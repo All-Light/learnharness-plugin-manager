@@ -1,0 +1,152 @@
+# Builds and publishes the signed plugin registry.
+#
+# resolve  – reads registry/sources.json + the awesome-learnharness list, inspects
+#            authors' release zips, decides what must be built. No secrets.
+# build    – builds each source-only plugin at an exact commit. Runs third-party
+#            npm scripts, so it gets no secrets and a read-only token that is not
+#            even stored in the checkout.
+# publish  – re-inspects every zip, writes registry.json, signs it, uploads to the
+#            "registry" release. Runs no third-party code.
+name: registry
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild every source-only plugin even if its commit did not change
+        type: boolean
+        default: false
+
+concurrency:
+  group: registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  resolve:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      builds: ${{ steps.resolve.outputs.builds }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - id: resolve
+        run: npx tsx scripts/registry/resolve.ts
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.rebuild && '1' || '0' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resolved
+          path: registry-out/
+          retention-days: 3
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.builds != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Build ${{ matrix.key }}
+        # Values go through the environment, never into the script text.
+        env:
+          KEY: ${{ matrix.key }}
+          REPO: ${{ matrix.repo }}
+          SHA: ${{ matrix.sha }}
+          SUBDIR: ${{ matrix.path }}
+        run: npx tsx scripts/registry/build-source.ts "$KEY" "$REPO" "$SHA" "$SUBDIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.key }}
+          path: registry-out/builds/${{ matrix.key }}/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [resolve, build]
+    if: always() && needs.resolve.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: resolved
+          path: registry-out/
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: registry-out/builds-raw/
+      - name: Arrange build outputs
+        run: |
+          mkdir -p registry-out/builds
+          for d in registry-out/builds-raw/build-*; do
+            [ -d "$d" ] || continue
+            key="${d##*/build-}"
+            mkdir -p "registry-out/builds/$key"
+            cp -r "$d"/. "registry-out/builds/$key/"
+          done
+      - name: Assemble and sign
+        run: npx tsx scripts/registry/assemble.ts
+        env:
+          REGISTRY_SIGNING_KEY: ${{ secrets.REGISTRY_SIGNING_KEY }}
+      - name: Upload to the registry release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view registry --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create registry --repo "$GITHUB_REPOSITORY" --title "Plugin registry" --latest=false \
+              --notes "Signed plugin registry and packages built by the registry workflow. New users: download plugin-manager.zip and follow the README."
+          fi
+          # Packages first, then the registry that points at them.
+          shopt -s nullglob
+          zips=(registry-out/publish/*.zip)
+          if [ ${#zips[@]} -gt 0 ]; then gh release upload registry "${zips[@]}" --repo "$GITHUB_REPOSITORY" --clobber; fi
+          gh release upload registry registry-out/publish/registry.json registry-out/publish/registry.json.sig --repo "$GITHUB_REPOSITORY" --clobber
+      - run: cat registry-out/coverage.md >> "$GITHUB_STEP_SUMMARY"

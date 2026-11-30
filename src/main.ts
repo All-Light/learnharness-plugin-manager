@@ -1,0 +1,1073 @@
+import type { PluginFrontendContext } from "learnharness-plugin-api";
+import { appVersion, host, type HostPlugin, type HostTheme } from "./host.ts";
+import type { Relations, RegistryPlugin, RegistryTheme } from "./shared/registry.ts";
+import {
+  checkHealth,
+  mergeRelations,
+  planDisable,
+  planEnable,
+  planInstall,
+  type CatalogEntry,
+  type InstalledEntry,
+  type Plan,
+  type World,
+} from "./shared/resolve.ts";
+import { isNewer } from "./shared/semver.ts";
+
+// ---- Data from the backend -------------------------------------------------
+
+interface CatalogPlugin extends RegistryPlugin {
+  registry: string;
+  official: boolean;
+}
+interface CatalogTheme extends RegistryTheme {
+  registry: string;
+}
+interface DiskPlugin {
+  id: string;
+  mode: "managed" | "developer";
+  version?: string;
+  name?: string;
+  hasPrevious: boolean;
+  previousVersion?: string;
+  hasData: boolean;
+  relations: Relations;
+  error?: string;
+}
+interface RegistryStatus {
+  url: string;
+  name: string;
+  official: boolean;
+  signed: boolean;
+  fetchedAt?: string;
+  generatedAt?: string;
+  error?: string;
+  plugins: number;
+  themes: number;
+}
+interface GitHubSource {
+  repo: string;
+  id: string;
+  version: string;
+  tag: string;
+  latestVersion?: string;
+}
+interface Settings {
+  extraRegistries: { url: string; publicKey?: string }[];
+  autoRefresh: boolean;
+  trustAcknowledged: boolean;
+}
+interface Overview {
+  selfId: string;
+  selfVersion: string;
+  layoutOk: boolean;
+  pluginsDirectory: string;
+  settings: Settings;
+  registries: RegistryStatus[];
+  plugins: CatalogPlugin[];
+  themes: CatalogTheme[];
+  disk: DiskPlugin[];
+  kept: string[];
+  github: GitHubSource[];
+}
+interface InstalledResult {
+  id: string;
+  version: string;
+  name: string;
+  replaced: boolean;
+}
+
+/** Relationships of Core plugins, which are not in any registry. */
+const CORE_RELATIONS: Record<string, Relations> = {
+  "drawing-pad": { provides: ["whiteboard"] },
+};
+
+const ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3h7z"/></svg>`;
+
+type Tab = "discover" | "installed" | "updates" | "themes" | "sources";
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: { className?: string; text?: string; attrs?: Record<string, string> } = {},
+  ...children: (Node | string | false | undefined)[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (props.className) node.className = props.className;
+  if (props.text !== undefined) node.textContent = props.text;
+  for (const [k, v] of Object.entries(props.attrs ?? {})) node.setAttribute(k, v);
+  for (const child of children) if (child) node.append(child);
+  return node;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function ago(iso?: string): string {
+  if (!iso) return "never";
+  const minutes = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+function link(href: string, text: string): HTMLAnchorElement {
+  const a = el("a", { text, className: "pm-link", attrs: { href, target: "_blank", rel: "noopener noreferrer" } });
+  return a;
+}
+
+// ---- Model -----------------------------------------------------------------
+
+class Model {
+  overview: Overview | undefined;
+  hostPlugins: HostPlugin[] = [];
+  hostThemes: HostTheme[] = [];
+  activeTheme = "default";
+  loadError: string | undefined;
+  hostError: string | undefined;
+  readonly restartNeeded = new Set<string>();
+  private listeners = new Set<() => void>();
+
+  constructor(private readonly ctx: PluginFrontendContext) {}
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  changed() {
+    for (const l of [...this.listeners]) l();
+  }
+
+  async load(refresh = false) {
+    try {
+      this.overview = await this.ctx.call<Overview>("overview", { refresh });
+      this.loadError = undefined;
+    } catch (error) {
+      this.loadError = errorText(error);
+    }
+    await this.loadHost();
+  }
+
+  async loadHost() {
+    try {
+      const [plugins, themes, active] = await Promise.all([host.plugins(), host.themes(), host.activeTheme()]);
+      this.hostPlugins = plugins;
+      this.hostThemes = themes;
+      this.activeTheme = active;
+      this.hostError = undefined;
+      for (const p of plugins) if (p.error?.startsWith("Restart required")) this.restartNeeded.add(p.id);
+    } catch (error) {
+      this.hostError = errorText(error);
+    }
+    this.changed();
+  }
+
+  catalogById(): Map<string, CatalogPlugin> {
+    return new Map((this.overview?.plugins ?? []).map((p) => [p.id, p]));
+  }
+  diskById(): Map<string, DiskPlugin> {
+    return new Map((this.overview?.disk ?? []).map((d) => [d.id, d]));
+  }
+  hostById(): Map<string, HostPlugin> {
+    return new Map(this.hostPlugins.map((p) => [p.id, p]));
+  }
+
+  world(): World {
+    const catalog = new Map<string, CatalogEntry>();
+    const registry = this.catalogById();
+    for (const p of registry.values())
+      catalog.set(p.id, {
+        id: p.id,
+        name: p.name,
+        installable: !!p.package,
+        ...(p.version ? { version: p.version } : {}),
+        ...(p.minAppVersion ? { minAppVersion: p.minAppVersion } : {}),
+        ...mergeRelations(p),
+      });
+    const disk = this.diskById();
+    const installed = new Map<string, InstalledEntry>();
+    for (const h of this.hostPlugins) {
+      const d = disk.get(h.id);
+      const version = h.manifest?.version ?? d?.version;
+      if (!version) continue;
+      installed.set(h.id, {
+        id: h.id,
+        name: h.manifest?.name ?? d?.name ?? h.id,
+        version,
+        enabled: h.enabled,
+        origin: h.origin,
+        managed: h.origin === "community" && d?.mode !== "developer",
+        ...mergeRelations(d?.relations, registry.get(h.id), CORE_RELATIONS[h.id]),
+      });
+    }
+    const v = appVersion();
+    return { catalog, installed, ...(v ? { appVersion: v } : {}) };
+  }
+
+  updates(): { plugin: CatalogPlugin; from: string }[] {
+    const disk = this.diskById();
+    const out: { plugin: CatalogPlugin; from: string }[] = [];
+    for (const h of this.hostPlugins) {
+      if (h.origin !== "community") continue;
+      const p = this.catalogById().get(h.id);
+      const version = h.manifest?.version ?? disk.get(h.id)?.version;
+      if (p?.package && p.version && version && isNewer(p.version, version) && disk.get(h.id)?.mode !== "developer")
+        out.push({ plugin: p, from: version });
+    }
+    return out;
+  }
+
+  githubUpdates(): GitHubSource[] {
+    return (this.overview?.github ?? []).filter((g) => g.latestVersion && isNewer(g.latestVersion, g.version));
+  }
+}
+
+// ---- Activation ------------------------------------------------------------
+
+export function activate(ctx: PluginFrontendContext) {
+  const model = new Model(ctx);
+  let status: { kind: "info" | "error" | "success"; text: string } | undefined;
+  let busy = false;
+  const setStatus = (s: typeof status) => {
+    status = s;
+    model.changed();
+  };
+
+  // Keep host state fresh when anything (including Settings) changes plugins.
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  const reloadHostSoon = () => {
+    clearTimeout(pending);
+    pending = setTimeout(() => void model.loadHost(), 250);
+  };
+  ctx.cleanup(() => clearTimeout(pending));
+  ctx.onAppEvent((event) => {
+    if ((event as { type?: string }).type === "plugins-changed") reloadHostSoon();
+  });
+  ctx.onResync(() => void model.load());
+
+  // ---- dialogs ----
+  const choose = <T extends string>(
+    title: string,
+    body: (Node | string)[],
+    choices: { label: string; value: T; variant?: "default" | "outline" | "destructive" | "secondary" }[],
+  ): Promise<T | undefined> =>
+    new Promise((resolve) => {
+      let done = false;
+      const finish = (value: T | undefined) => {
+        if (done) return;
+        done = true;
+        resolve(value);
+        dialog.dispose();
+      };
+      const content = el("div", { className: "pm-dialog" }, el("h2", { text: title }));
+      for (const part of body) content.append(typeof part === "string" ? el("p", { text: part }) : part);
+      const row = el("div", { className: "pm-dialog-actions" });
+      content.append(row);
+      const dialog = ctx.ui.openDialog({ title, content, onClose: () => finish(undefined) }, { signal: ctx.signal });
+      for (const c of choices)
+        ctx.ui.mountButton(
+          row,
+          { label: c.label, variant: c.variant ?? "outline", size: "sm", onClick: () => finish(c.value) },
+          { signal: ctx.signal },
+        );
+    });
+
+  const trustNotice = () =>
+    el(
+      "div",
+      { className: "pm-notice" },
+      el("strong", { text: "Plugins are trusted code. " }),
+      "They run inside LearnHarness with access to your files and network, like any app you install. Community plugins are made by independent authors and are not reviewed by the LearnHarness project. Install plugins whose authors you trust.",
+    );
+
+  const list = (items: string[]) => {
+    const ul = el("ul", { className: "pm-list" });
+    for (const i of items) ul.append(el("li", { text: i }));
+    return ul;
+  };
+
+  // ---- flows ----
+  const guard = async (label: string, task: () => Promise<void>) => {
+    if (busy) return;
+    busy = true;
+    setStatus({ kind: "info", text: label });
+    try {
+      await task();
+    } catch (error) {
+      setStatus({ kind: "error", text: errorText(error) });
+    } finally {
+      busy = false;
+      await model.load();
+    }
+  };
+
+  /** Show problems/conflicts; resolve to the plugins to disable first, or undefined to cancel. */
+  const confirmPlan = async (plan: Plan, verb: string): Promise<string[] | undefined> => {
+    const name = model.world().catalog.get(plan.target)?.name ?? model.world().installed.get(plan.target)?.name ?? plan.target;
+    if (plan.problems.length) {
+      await choose(`Can't ${verb.toLowerCase()} ${name}`, [list(plan.problems.map((p) => p.message))], [
+        { label: "Close", value: "close" },
+      ]);
+      return undefined;
+    }
+    const needsTrust =
+      !model.overview?.settings.trustAcknowledged && plan.steps.some((s) => s.action === "install" || s.action === "update");
+    if (!plan.conflicts.length && !needsTrust) return [];
+    const body: (Node | string)[] = [];
+    const extra = plan.steps.filter((s) => s.id !== plan.target);
+    if (extra.length)
+      body.push(
+        `${name} needs:`,
+        list(extra.map((s) => `${s.name}${s.toVersion ? ` ${s.toVersion}` : ""} (${s.action === "enable" ? "will be enabled" : s.action === "update" ? "will be updated" : "will be installed"})`)),
+      );
+    if (plan.conflicts.length) {
+      body.push(el("p", { className: "pm-warn", text: "Possible conflicts:" }));
+      body.push(
+        list(
+          plan.conflicts.map(
+            (c) => `${c.name} ↔ ${c.otherName}${c.otherOrigin === "core" ? " (Core plugin)" : ""}: ${c.reason}`,
+          ),
+        ),
+      );
+    }
+    if (needsTrust) body.push(trustNotice());
+    // Only already-enabled plugins can be switched off; a conflict inside the plan itself can only be accepted.
+    const disable = [...new Set(plan.conflicts.filter((c) => !c.otherInPlan).map((c) => c.other))];
+    const choices: { label: string; value: "swap" | "anyway" | "cancel"; variant?: "default" | "outline" }[] = [];
+    if (disable.length) {
+      const names = disable.map((id) => model.world().installed.get(id)?.name ?? id).join(", ");
+      choices.push({ label: `Disable ${names} and ${verb.toLowerCase()}`, value: "swap", variant: "default" });
+      choices.push({ label: `${verb} anyway`, value: "anyway" });
+    } else {
+      choices.push({ label: needsTrust ? `I understand, ${verb.toLowerCase()}` : `${verb} anyway`, value: "anyway", variant: "default" });
+    }
+    choices.push({ label: "Cancel", value: "cancel" });
+    const answer = await choose(`${verb} ${name}?`, body, choices);
+    if (!answer || answer === "cancel") return undefined;
+    if (needsTrust) {
+      await ctx.call("settings", { trustAcknowledged: true });
+      if (model.overview) model.overview.settings.trustAcknowledged = true;
+    }
+    return answer === "swap" ? disable : [];
+  };
+
+  const runPlan = async (plan: Plan, disable: string[]) => {
+    const world = model.world();
+    for (const id of disable) {
+      setStatus({ kind: "info", text: `Disabling ${world.installed.get(id)?.name ?? id}…` });
+      await host.setEnabled(id, false);
+    }
+    const downloads = plan.steps.filter((s) => s.action === "install" || s.action === "update");
+    let n = 0;
+    for (const step of downloads) {
+      n++;
+      setStatus({
+        kind: "info",
+        text: `${step.action === "update" ? "Updating" : "Installing"} ${step.name}${downloads.length > 1 ? ` (${n} of ${downloads.length})` : ""}…`,
+      });
+      const result = await ctx.call<InstalledResult>("install", { id: step.id });
+      if (result.replaced && world.installed.get(step.id)?.enabled) model.restartNeeded.add(step.id);
+    }
+    let plugins = downloads.length ? await host.refresh() : model.hostPlugins;
+    for (const step of plan.steps) {
+      const now = plugins.find((p) => p.id === step.id);
+      if (now && !now.enabled) {
+        setStatus({ kind: "info", text: `Enabling ${step.name}…` });
+        plugins = await host.setEnabled(step.id, true);
+      }
+    }
+    const failed = plan.steps
+      .map((s) => plugins.find((p) => p.id === s.id))
+      .filter((p): p is HostPlugin => !!p && p.status === "error" && !p.error?.startsWith("Restart required"));
+    if (failed.length) throw new Error(failed.map((p) => `${p.manifest?.name ?? p.id}: ${p.error}`).join(" · "));
+  };
+
+  const finishedText = (plan: Plan, verbPast: string) => {
+    const target = plan.steps.find((s) => s.id === plan.target);
+    const extra = plan.steps.filter((s) => s.id !== plan.target).map((s) => s.name);
+    let text = `${target?.name ?? plan.target} ${verbPast}${extra.length ? `, together with ${extra.join(", ")}` : ""}.`;
+    if (plan.steps.some((s) => model.restartNeeded.has(s.id))) text += " Restart LearnHarness to load the new version.";
+    const suggestions = plan.suggestions.filter((s) => s.installable).map((s) => s.name);
+    if (suggestions.length) text += ` Works well with: ${suggestions.join(", ")}.`;
+    return text;
+  };
+
+  const install = (id: string) =>
+    guard("Checking dependencies…", async () => {
+      const plan = planInstall(model.world(), id);
+      if (plan.noop) {
+        setStatus({ kind: "success", text: "Already installed and enabled." });
+        return;
+      }
+      const isUpdate = plan.steps.find((s) => s.id === id)?.action === "update";
+      const disable = await confirmPlan(plan, isUpdate ? "Update" : "Install");
+      if (!disable) return setStatus(undefined);
+      await runPlan(plan, disable);
+      setStatus({ kind: "success", text: finishedText(plan, isUpdate ? "was updated" : "is installed and enabled") });
+    });
+
+  const enable = (id: string) =>
+    guard("Checking dependencies…", async () => {
+      const plan = planEnable(model.world(), id);
+      const disable = await confirmPlan(plan, "Enable");
+      if (!disable) return setStatus(undefined);
+      await runPlan(plan, disable);
+      setStatus({ kind: "success", text: finishedText(plan, "is enabled") });
+    });
+
+  const disable = (id: string) =>
+    guard("Checking what depends on it…", async () => {
+      const world = model.world();
+      const name = world.installed.get(id)?.name ?? id;
+      const dependents = planDisable(world, id);
+      if (dependents.length) {
+        const answer = await choose(
+          `Disable ${name}?`,
+          [`These enabled plugins need ${name} and will be disabled too:`, list(dependents.map((d) => d.name))],
+          [
+            { label: "Disable all", value: "yes", variant: "default" },
+            { label: "Cancel", value: "no" },
+          ],
+        );
+        if (answer !== "yes") return setStatus(undefined);
+      }
+      for (const d of dependents) await host.setEnabled(d.id, false);
+      await host.setEnabled(id, false);
+      setStatus({ kind: "success", text: `${[name, ...dependents.map((d) => d.name)].join(", ")} disabled.` });
+    });
+
+  const uninstall = (id: string) =>
+    guard("Checking what depends on it…", async () => {
+      const world = model.world();
+      const name = world.installed.get(id)?.name ?? id;
+      const dependents = planDisable(world, id);
+      const disk = model.diskById().get(id);
+      const body: (Node | string)[] = [];
+      if (dependents.length) body.push(`These plugins need ${name} and will be disabled:`, list(dependents.map((d) => d.name)));
+      body.push(
+        disk?.hasData
+          ? `Its settings and records are kept, and come back if you install ${name} again.`
+          : `${name} has no saved data.`,
+      );
+      const choices: { label: string; value: "keep" | "delete" | "cancel"; variant?: "default" | "destructive" | "outline" }[] = [
+        { label: "Uninstall", value: "keep", variant: "default" },
+      ];
+      if (disk?.hasData) choices.push({ label: "Uninstall and delete its data", value: "delete", variant: "destructive" });
+      choices.push({ label: "Cancel", value: "cancel" });
+      const answer = await choose(`Uninstall ${name}?`, body, choices);
+      if (!answer || answer === "cancel") return setStatus(undefined);
+      for (const d of dependents) await host.setEnabled(d.id, false);
+      if (world.installed.get(id)?.enabled) await host.setEnabled(id, false);
+      setStatus({ kind: "info", text: `Removing ${name}…` });
+      const result = await ctx.call<{ keptData: boolean }>("uninstall", { id, deleteData: answer === "delete" });
+      await host.refresh();
+      model.restartNeeded.delete(id);
+      setStatus({
+        kind: "success",
+        text: `${name} was uninstalled${result.keptData ? "; its data is kept" : ""}.`,
+      });
+    });
+
+  const rollBack = (id: string) =>
+    guard("Restoring the previous version…", async () => {
+      const disk = model.diskById().get(id);
+      const name = model.world().installed.get(id)?.name ?? id;
+      const answer = await choose(
+        `Roll back ${name}?`,
+        [`This puts back version ${disk?.previousVersion ?? "(previous)"}. Restart LearnHarness afterwards to load it.`],
+        [
+          { label: "Roll back", value: "yes", variant: "default" },
+          { label: "Cancel", value: "no" },
+        ],
+      );
+      if (answer !== "yes") return setStatus(undefined);
+      const result = await ctx.call<InstalledResult>("rollback", { id });
+      await host.refresh();
+      model.restartNeeded.add(id);
+      setStatus({ kind: "success", text: `${name} ${result.version} restored. Restart LearnHarness to load it.` });
+    });
+
+  const updateAll = () =>
+    guard("Checking updates…", async () => {
+      const updates = model.updates();
+      for (const { plugin } of updates) {
+        const plan = planInstall(model.world(), plugin.id);
+        if (plan.problems.length || plan.conflicts.length) {
+          setStatus({ kind: "error", text: `${plugin.name} needs attention; update it on its own.` });
+          return;
+        }
+        await runPlan(plan, []);
+      }
+      setStatus({
+        kind: "success",
+        text: `${updates.length} plugin${updates.length === 1 ? "" : "s"} updated. Restart LearnHarness to load the new versions.`,
+      });
+    });
+
+  const installGitHub = (repo: string) =>
+    guard("Looking up the latest release…", async () => {
+      // Always ask: unlike registry plugins, nothing about this one was checked.
+      const answer = await choose(
+        `Install from ${repo}?`,
+        [
+          trustNotice(),
+          "This plugin is not in a registry, so nobody has checked that it installs cleanly or works with your other plugins.",
+        ],
+        [
+          { label: "Install", value: "yes", variant: "default" },
+          { label: "Cancel", value: "no" },
+        ],
+      );
+      if (answer !== "yes") return setStatus(undefined);
+      const result = await ctx.call<InstalledResult & { repo: string }>("install-github", { repo });
+      const plugins = await host.refresh();
+      if (result.replaced && model.hostById().get(result.id)?.enabled) model.restartNeeded.add(result.id);
+      if (!plugins.find((p) => p.id === result.id)?.enabled) await host.setEnabled(result.id, true);
+      setStatus({ kind: "success", text: `${result.name} ${result.version} installed from ${result.repo}.` });
+    });
+
+  const installTheme = (theme: CatalogTheme, apply: boolean) =>
+    guard(`Adding ${theme.name}…`, async () => {
+      let installed = model.hostThemes.find((t) => sameTheme(t, theme));
+      if (!installed) installed = await host.addTheme({ name: theme.name, mode: theme.mode, colors: theme.colors });
+      if (apply) await applyTheme(installed.id, theme.name);
+      else setStatus({ kind: "success", text: `${theme.name} added to Settings → Appearance.` });
+    });
+
+  const applyTheme = async (id: string, name: string) => {
+    await host.applyTheme(id);
+    model.activeTheme = id;
+    setStatus({ kind: "success", text: `${name} is now your theme. Reloading the window to show it…` });
+    setTimeout(() => window.location.reload(), 900);
+  };
+
+  // ---- registration ----
+  ctx.registerView({
+    id: "plugins",
+    name: "Plugin Manager",
+    mount(container, signal) {
+      return mountView(container, signal);
+    },
+  });
+  ctx.registerAction({ id: "open", name: "Plugin Manager", icon: ICON, run: () => ctx.app.openView("plugins") });
+  ctx.placeAction({ id: "open-sidebar", actionId: "open", location: "sidebar" });
+  ctx.registerSettings((container: HTMLElement, signal: AbortSignal) => {
+    {
+      const wrap = el("div", { className: "pm-settings" });
+      container.append(wrap);
+      const rowsFor = (settings: Settings) => [
+        {
+          type: "toggle" as const,
+          key: "autoRefresh",
+          label: "Check the registry automatically",
+          description: "Look for new plugins and updates every few hours while the Plugin Manager is open.",
+          value: settings.autoRefresh,
+          onChange: async (value: boolean) => {
+            const next = await ctx.call<Settings>("settings", { autoRefresh: value });
+            if (model.overview) model.overview.settings = next;
+            rows.update({ rows: rowsFor(next) });
+          },
+        },
+      ];
+      const rows = ctx.ui.mountSettingsRows(
+        wrap,
+        { rows: rowsFor(model.overview?.settings ?? { autoRefresh: true, extraRegistries: [], trustAcknowledged: false }) },
+        { signal },
+      );
+      void ctx.call<Settings>("settings").then((s) => !signal.aborted && rows.update({ rows: rowsFor(s) }));
+      const actions = el("div", { className: "pm-settings-actions" });
+      wrap.append(actions);
+      ctx.ui.mountButton(actions, { label: "Open Plugin Manager", icon: ICON, onClick: () => ctx.app.openView("plugins") }, { signal });
+    }
+  });
+
+  // ---- view ----
+  function mountView(container: HTMLElement, signal: AbortSignal) {
+    let tab: Tab = "discover";
+    let query = "";
+    const root = el("div", { className: "pm" });
+    const tabs = el("div", { className: "pm-tabs", attrs: { role: "tablist" } });
+    const search = el("input", {
+      className: "pm-search",
+      attrs: { type: "search", placeholder: "Search plugins and themes", "aria-label": "Search plugins and themes" },
+    });
+    const refreshSlot = el("span");
+    const head = el("div", { className: "pm-head" }, tabs, search, refreshSlot);
+    const statusBar = el("div", { className: "pm-status", attrs: { "aria-live": "polite" } });
+    const body = el("div", { className: "pm-body" });
+    root.append(head, statusBar, body);
+    container.append(root);
+
+    ctx.ui.mountButton(
+      refreshSlot,
+      {
+        label: "Refresh",
+        variant: "outline",
+        size: "sm",
+        onClick: () =>
+          guard("Downloading the plugin list…", async () => {
+            await model.load(true);
+            setStatus({ kind: "success", text: "The plugin list is up to date." });
+          }),
+      },
+      { signal },
+    );
+    search.addEventListener("input", () => {
+      query = search.value.trim().toLowerCase();
+      render();
+    });
+
+    let renderScope: AbortController | undefined;
+    signal.addEventListener("abort", () => renderScope?.abort());
+
+    const button = (
+      parent: HTMLElement,
+      label: string,
+      onClick: () => unknown,
+      variant: "default" | "outline" | "secondary" | "ghost" | "destructive" = "outline",
+      disabled = false,
+    ) =>
+      ctx.ui.mountButton(
+        parent,
+        { label, variant, size: "sm", disabled: disabled || busy, onClick: async () => void (await onClick()) },
+        { signal: renderScope!.signal },
+      );
+
+    const badge = (parent: HTMLElement, text: string, color?: string) =>
+      ctx.ui.mountBadge(parent, { text, ...(color ? { color } : {}) }, { signal: renderScope!.signal });
+
+    const matches = (...fields: (string | undefined)[]) =>
+      !query || fields.some((f) => f?.toLowerCase().includes(query));
+
+    function renderTabs() {
+      tabs.replaceChildren();
+      const updates = model.updates().length + model.githubUpdates().length;
+      const installedCount = model.hostPlugins.filter((p) => p.origin === "community").length;
+      const entries: [Tab, string][] = [
+        ["discover", "Discover"],
+        ["installed", `Installed${installedCount ? ` (${installedCount})` : ""}`],
+        ["updates", `Updates${updates ? ` (${updates})` : ""}`],
+        ["themes", "Themes"],
+        ["sources", "Sources"],
+      ];
+      for (const [id, label] of entries) {
+        const b = el("button", {
+          className: `pm-tab${tab === id ? " pm-tab-active" : ""}`,
+          text: label,
+          attrs: { role: "tab", "aria-selected": String(tab === id), type: "button" },
+        });
+        b.addEventListener("click", () => {
+          tab = id;
+          render();
+        });
+        tabs.append(b);
+      }
+    }
+
+    function renderStatus() {
+      statusBar.replaceChildren();
+      statusBar.className = "pm-status";
+      const notes: HTMLElement[] = [];
+      if (status) notes.push(el("div", { className: `pm-msg pm-msg-${status.kind}`, text: status.text }));
+      if (model.loadError)
+        notes.push(el("div", { className: "pm-msg pm-msg-error", text: `Could not load the plugin list: ${model.loadError}` }));
+      if (model.hostError)
+        notes.push(
+          el("div", {
+            className: "pm-msg pm-msg-error",
+            text: `Could not read LearnHarness's plugin list (${model.hostError}). You can still enable plugins in Settings → Community plugins.`,
+          }),
+        );
+      const o = model.overview;
+      if (o && !o.layoutOk)
+        notes.push(
+          el("div", {
+            className: "pm-msg pm-msg-error",
+            text: "The Plugin Manager runs from a source checkout or an unusual folder, so it cannot install plugins. Install its release zip into the plugins folder.",
+          }),
+        );
+      for (const r of o?.registries ?? [])
+        if (r.error)
+          notes.push(
+            el("div", {
+              className: "pm-msg pm-msg-error",
+              text: `${r.official ? "The official registry" : r.url} could not be updated: ${r.error}${r.fetchedAt ? ` (showing the copy from ${ago(r.fetchedAt)})` : ""}`,
+            }),
+          );
+      if (model.restartNeeded.size) {
+        const names = [...model.restartNeeded].map((id) => model.world().installed.get(id)?.name ?? id);
+        notes.push(
+          el("div", {
+            className: "pm-msg pm-msg-info",
+            text: `Restart LearnHarness to finish updating ${names.join(", ")}.`,
+          }),
+        );
+      }
+      for (const issue of checkHealth(model.world()))
+        notes.push(el("div", { className: "pm-msg pm-msg-warn", text: issue.message }));
+      statusBar.append(...notes);
+    }
+
+    function relationsLine(p: { id: string } & Relations): HTMLElement | undefined {
+      const world = model.world();
+      const name = (id: string) => world.installed.get(id)?.name ?? world.catalog.get(id)?.name ?? id;
+      const parts: HTMLElement[] = [];
+      if (p.requires?.length)
+        parts.push(
+          el("span", { text: `Requires: ${p.requires.map((d) => `${name(d.id)}${d.version ? ` ${d.version}` : ""}`).join(", ")}` }),
+        );
+      if (p.recommends?.length)
+        parts.push(el("span", { text: `Works well with: ${p.recommends.map((r) => name(r.id)).join(", ")}` }));
+      const conflicts = new Map<string, string>();
+      for (const c of p.conflicts ?? []) conflicts.set(c.id, c.reason);
+      for (const other of world.catalog.values())
+        for (const c of other.conflicts ?? []) if (c.id === p.id && !conflicts.has(other.id)) conflicts.set(other.id, c.reason);
+      if (conflicts.size) {
+        const span = el("span", { className: "pm-conflict" });
+        span.textContent = `Conflicts with: ${[...conflicts.keys()]
+          .map((id) => `${name(id)}${world.installed.get(id)?.enabled ? " (enabled)" : ""}`)
+          .join(", ")}`;
+        span.title = [...conflicts.entries()].map(([id, r]) => `${name(id)}: ${r}`).join("\n");
+        parts.push(span);
+      }
+      const provides = p.provides ?? [];
+      const overlaps = [...world.installed.values()].filter(
+        (i) => i.enabled && i.id !== p.id && i.provides?.some((t) => provides.includes(t)) && !conflicts.has(i.id),
+      );
+      if (overlaps.length)
+        parts.push(el("span", { className: "pm-conflict", text: `Similar to enabled: ${overlaps.map((o) => o.name).join(", ")}` }));
+      if (!parts.length) return undefined;
+      return el("div", { className: "pm-relations" }, ...parts);
+    }
+
+    function pluginCard(p: CatalogPlugin | undefined, h: HostPlugin | undefined): HTMLElement {
+      const id = p?.id ?? h!.id;
+      const disk = model.diskById().get(id);
+      const installedVersion = h?.manifest?.version ?? disk?.version;
+      const name = h?.manifest?.name ?? p?.name ?? id;
+      const card = el("article", { className: "pm-card" });
+      const title = el("div", { className: "pm-card-title" }, el("h3", { text: name }));
+      const meta = el("div", { className: "pm-card-meta" });
+      const author = p?.author ?? h?.manifest?.author;
+      if (author) meta.append(el("span", { text: `by ${author}` }));
+      const shownVersion = installedVersion ?? p?.version;
+      if (shownVersion) meta.append(el("span", { text: `v${shownVersion}` }));
+      if (p?.license) meta.append(el("span", { text: p.license }));
+      if (p?.homepage) meta.append(link(p.homepage, "Source"));
+      const badges = el("div", { className: "pm-badges" });
+      title.append(badges);
+      card.append(title, meta);
+      const description = p?.description || h?.manifest?.description;
+      if (description) card.append(el("p", { className: "pm-desc", text: description }));
+      if (p?.note) card.append(el("p", { className: "pm-note", text: p.note }));
+      const relations = relationsLine({ id, ...mergeRelations(disk?.relations, p, CORE_RELATIONS[id]) });
+      if (relations) card.append(relations);
+      if (h?.status === "error" && h.error) card.append(el("p", { className: "pm-error", text: h.error }));
+      if (!p && h?.origin === "community") {
+        const gh = model.overview?.github.find((g) => g.id === id);
+        card.append(
+          el("p", {
+            className: "pm-note",
+            text: gh ? `Installed from github.com/${gh.repo} (${gh.tag}).` : "Not in any registry: installed by hand or from your own folder.",
+          }),
+        );
+      }
+      const actions = el("div", { className: "pm-actions" });
+      card.append(actions);
+      // Badges and buttons are host widgets; they mount when the card is in the document.
+      queueMicrotask(() => {
+        if (renderScope?.signal.aborted) return;
+        if (p?.beta) badge(badges, "beta", "var(--warning, #d29922)");
+        if (h?.origin === "core") badge(badges, "Core");
+        if (h) badge(badges, h.enabled ? "Enabled" : "Disabled", h.enabled ? "var(--success, #3fb950)" : undefined);
+        if (disk?.mode === "developer") badge(badges, "source checkout");
+        if (model.restartNeeded.has(id)) badge(badges, "restart needed", "var(--warning, #d29922)");
+        const updatable = !!(p?.version && installedVersion && isNewer(p.version, installedVersion) && disk?.mode !== "developer");
+        if (updatable) badge(badges, `update ${p!.version}`, "var(--accent, #4493f8)");
+        if (h?.origin === "core") {
+          return; // managed in Settings → Core plugins
+        }
+        if (!h) {
+          if (p?.package) {
+            const plan = planInstall(model.world(), id);
+            const extra = plan.steps.filter((s) => s.id !== id && s.action === "install").length;
+            button(actions, extra ? `Install (+${extra} required)` : "Install", () => install(id), "default", !model.overview?.layoutOk);
+          } else {
+            actions.append(el("span", { className: "pm-note", text: p?.unavailable ?? "Not installable." }));
+          }
+          return;
+        }
+        if (updatable) button(actions, `Update to ${p!.version}`, () => install(id), "default");
+        if (h.enabled) button(actions, "Disable", () => disable(id));
+        else button(actions, "Enable", () => enable(id), updatable ? "outline" : "default");
+        if (disk?.mode === "managed" && id !== model.overview?.selfId) {
+          if (disk.hasPrevious) button(actions, `Roll back to ${disk.previousVersion ?? "previous"}`, () => rollBack(id), "ghost");
+          button(actions, "Uninstall", () => uninstall(id), "ghost");
+        }
+      });
+      return card;
+    }
+
+    function renderDiscover() {
+      const o = model.overview;
+      if (!o) {
+        body.append(el("p", { className: "pm-empty", text: model.loadError ? "" : "Loading…" }));
+        return;
+      }
+      const hosts = model.hostById();
+      const plugins = o.plugins
+        .filter((p) => p.id !== o.selfId || !hosts.has(p.id))
+        .filter((p) => matches(p.name, p.id, p.description, p.author, ...(p.tags ?? [])))
+        .sort((a, b) => Number(!a.package) - Number(!b.package) || a.name.localeCompare(b.name));
+      const official = o.registries.find((r) => r.official);
+      body.append(
+        el("p", {
+          className: "pm-summary",
+          text: `${o.plugins.length} plugins and ${o.themes.length} themes${official?.generatedAt ? ` · list built ${ago(official.generatedAt)}` : ""} · checked ${ago(official?.fetchedAt)}`,
+        }),
+      );
+      if (!plugins.length) body.append(el("p", { className: "pm-empty", text: query ? "No plugin matches your search." : "The plugin list is empty. Try Refresh." }));
+      const grid = el("div", { className: "pm-grid" });
+      for (const p of plugins) grid.append(pluginCard(p, hosts.get(p.id)));
+      body.append(grid);
+    }
+
+    function renderInstalled() {
+      const catalog = model.catalogById();
+      const community = model.hostPlugins
+        .filter((h) => h.origin === "community")
+        .filter((h) => matches(h.manifest?.name, h.id, h.manifest?.description));
+      const grid = el("div", { className: "pm-grid" });
+      for (const h of community) grid.append(pluginCard(catalog.get(h.id), h));
+      if (!community.length)
+        body.append(el("p", { className: "pm-empty", text: query ? "No installed plugin matches." : "No community plugins installed yet. Open Discover to add some." }));
+      body.append(grid);
+      const core = model.hostPlugins.filter((h) => h.origin === "core");
+      if (core.length) {
+        body.append(el("h2", { className: "pm-section", text: "Core plugins" }), el("p", { className: "pm-summary", text: "These come with LearnHarness. Turn them on or off in Settings → Core plugins." }));
+        const coreGrid = el("div", { className: "pm-grid" });
+        for (const h of core) coreGrid.append(pluginCard(undefined, h));
+        body.append(coreGrid);
+      }
+    }
+
+    function renderUpdates() {
+      const updates = model.updates();
+      const gh = model.githubUpdates();
+      const top = el("div", { className: "pm-row" });
+      body.append(top);
+      queueMicrotask(() => {
+        if (renderScope?.signal.aborted) return;
+        if (updates.length > 1) button(top, `Update all (${updates.length})`, () => updateAll(), "default");
+        if (model.overview?.github.length)
+          button(top, "Check GitHub installs for updates", () =>
+            guard("Checking GitHub…", async () => {
+              await ctx.call("check-github");
+              setStatus({ kind: "success", text: "Checked." });
+            }),
+          );
+      });
+      if (!updates.length && !gh.length) body.append(el("p", { className: "pm-empty", text: "Everything is up to date." }));
+      const grid = el("div", { className: "pm-grid" });
+      const hosts = model.hostById();
+      for (const { plugin } of updates) grid.append(pluginCard(plugin, hosts.get(plugin.id)));
+      body.append(grid);
+      for (const g of gh) {
+        const row = el("div", { className: "pm-row" }, el("span", { text: `${g.id}: ${g.version} → ${g.latestVersion} (github.com/${g.repo})` }));
+        body.append(row);
+        queueMicrotask(() => !renderScope?.signal.aborted && button(row, "Update", () => installGitHub(g.repo), "default"));
+      }
+    }
+
+    function sameThemeAny(t: CatalogTheme) {
+      return model.hostThemes.find((h) => sameTheme(h, t));
+    }
+
+    function renderThemes() {
+      const o = model.overview;
+      const themes = (o?.themes ?? []).filter((t) => matches(t.name, t.author, t.mode));
+      body.append(
+        el("p", {
+          className: "pm-summary",
+          text: "Themes change LearnHarness's colors. Adding one puts it in Settings → Appearance; applying it reloads the window.",
+        }),
+      );
+      if (!themes.length) body.append(el("p", { className: "pm-empty", text: query ? "No theme matches." : "No themes in the registry yet." }));
+      const grid = el("div", { className: "pm-grid" });
+      for (const t of themes) {
+        const installed = sameThemeAny(t);
+        const active = installed && installed.id === model.activeTheme;
+        const swatch = el("div", {
+          className: "pm-swatch",
+          attrs: { "aria-hidden": "true", style: `background:${t.colors.background};border-color:${t.colors.border}` },
+        });
+        swatch.append(
+          el("div", { className: "pm-swatch-surface", attrs: { style: `background:${t.colors.surface};color:${t.colors.text}` } },
+            el("span", { text: "Aa ", attrs: { style: `color:${t.colors.bold};font-weight:700` } }),
+            el("span", { text: "text ", attrs: { style: `color:${t.colors.text}` } }),
+            el("span", { text: "code", attrs: { style: `color:${t.colors.code};font-family:monospace` } }),
+          ),
+        );
+        const dots = el("div", { className: "pm-dots" });
+        for (const key of ["accent", "success", "warning", "error", "italic", "textMuted"] as const)
+          dots.append(el("span", { attrs: { style: `background:${t.colors[key]}` } }));
+        swatch.append(dots);
+        const card = el(
+          "article",
+          { className: "pm-card" },
+          swatch,
+          el("div", { className: "pm-card-title" }, el("h3", { text: t.name })),
+          el("div", { className: "pm-card-meta" }, el("span", { text: `${t.mode} theme` }), t.author && el("span", { text: `by ${t.author}` }), t.homepage && link(t.homepage, "Source")),
+        );
+        const actions = el("div", { className: "pm-actions" });
+        card.append(actions);
+        grid.append(card);
+        queueMicrotask(() => {
+          if (renderScope?.signal.aborted) return;
+          if (active) {
+            badge(actions, "Active", "var(--success, #3fb950)");
+            return;
+          }
+          button(actions, installed ? "Apply" : "Add and apply", () => (installed ? guard("Applying…", () => applyTheme(installed.id, t.name)) : installTheme(t, true)), "default");
+          if (!installed) button(actions, "Add", () => installTheme(t, false));
+          else
+            button(actions, "Remove", () =>
+              guard(`Removing ${t.name}…`, async () => {
+                await host.removeTheme(installed.id);
+                setStatus({ kind: "success", text: `${t.name} removed.` });
+              }), "ghost");
+        });
+      }
+      body.append(grid);
+    }
+
+    function renderSources() {
+      const o = model.overview;
+      body.append(el("h2", { className: "pm-section", text: "Registries" }));
+      const regs = el("div", { className: "pm-stack" });
+      for (const r of o?.registries ?? []) {
+        const row = el(
+          "div",
+          { className: "pm-source" },
+          el("div", {}, el("strong", { text: r.official ? `${r.name} (official)` : r.name })),
+          el("div", { className: "pm-card-meta" },
+            el("span", { text: r.url }),
+            el("span", { text: r.signed ? "signature verified" : "unsigned" }),
+            el("span", { text: `${r.plugins} plugins, ${r.themes} themes` }),
+            el("span", { text: `checked ${ago(r.fetchedAt)}` }),
+          ),
+          r.error ? el("p", { className: "pm-error", text: r.error }) : undefined,
+        );
+        regs.append(row);
+        if (!r.official)
+          queueMicrotask(() =>
+            !renderScope?.signal.aborted &&
+            button(row, "Remove", () =>
+              guard("Saving…", async () => {
+                const extra = (o?.settings.extraRegistries ?? []).filter((x) => x.url !== r.url);
+                await ctx.call("settings", { extraRegistries: extra });
+                setStatus({ kind: "success", text: "Registry removed." });
+              }), "ghost"),
+          );
+      }
+      body.append(regs);
+
+      const addForm = el("form", { className: "pm-form" });
+      const url = el("input", { attrs: { type: "url", placeholder: "https://…/registry.json", "aria-label": "Registry address", required: "" } });
+      const key = el("input", { attrs: { type: "text", placeholder: "Public key (optional, base64)", "aria-label": "Registry public key" } });
+      const addSlot = el("span");
+      addForm.append(el("label", { text: "Add a registry" }), url, key, addSlot);
+      addForm.addEventListener("submit", (e) => e.preventDefault());
+      body.append(addForm);
+
+      body.append(
+        el("h2", { className: "pm-section", text: "Install from GitHub" }),
+        el("p", {
+          className: "pm-summary",
+          text: "For a plugin that is not in a registry (for example your own): enter its public repository. The latest release's plugin zip is installed and enabled.",
+        }),
+      );
+      const ghForm = el("form", { className: "pm-form" });
+      const repo = el("input", { attrs: { type: "text", placeholder: "owner/repository", "aria-label": "GitHub repository" } });
+      const ghSlot = el("span");
+      ghForm.append(repo, ghSlot);
+      ghForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        if (repo.value.trim()) void installGitHub(repo.value.trim());
+      });
+      body.append(ghForm);
+
+      if (o?.kept.length) {
+        body.append(
+          el("h2", { className: "pm-section", text: "Kept data" }),
+          el("p", { className: "pm-summary", text: "Settings and records of uninstalled plugins. They come back when you reinstall the plugin." }),
+        );
+        for (const id of o.kept) {
+          const row = el("div", { className: "pm-row" }, el("span", { text: model.catalogById().get(id)?.name ?? id }));
+          body.append(row);
+          queueMicrotask(() =>
+            !renderScope?.signal.aborted &&
+            button(row, "Delete", () =>
+              guard("Deleting…", async () => {
+                const answer = await choose(`Delete ${id}'s data?`, ["This cannot be undone."], [
+                  { label: "Delete", value: "yes", variant: "destructive" },
+                  { label: "Cancel", value: "no" },
+                ]);
+                if (answer !== "yes") return setStatus(undefined);
+                await ctx.call("forget-data", { id });
+                setStatus({ kind: "success", text: "Deleted." });
+              }), "ghost"),
+          );
+        }
+      }
+      body.append(
+        el("p", { className: "pm-summary pm-path", text: `Plugins folder: ${o?.pluginsDirectory ?? "unknown"} · Plugin Manager ${o?.selfVersion ?? ""}` }),
+      );
+
+      queueMicrotask(() => {
+        if (renderScope?.signal.aborted) return;
+        button(addSlot, "Add", () =>
+          guard("Checking the registry…", async () => {
+            if (!url.value.trim()) throw new Error("Enter the registry's https:// address.");
+            const extra = [...(o?.settings.extraRegistries ?? []), { url: url.value.trim(), ...(key.value.trim() ? { publicKey: key.value.trim() } : {}) }];
+            await ctx.call("settings", { extraRegistries: extra });
+            await model.load(true);
+            setStatus({ kind: "success", text: "Registry added." });
+          }), "default");
+        button(ghSlot, "Install", () => repo.value.trim() && installGitHub(repo.value.trim()), "default");
+      });
+    }
+
+    function render() {
+      renderScope?.abort();
+      renderScope = new AbortController();
+      renderTabs();
+      renderStatus();
+      body.replaceChildren();
+      if (tab === "discover") renderDiscover();
+      else if (tab === "installed") renderInstalled();
+      else if (tab === "updates") renderUpdates();
+      else if (tab === "themes") renderThemes();
+      else renderSources();
+    }
+
+    const unsubscribe = model.subscribe(render);
+    render();
+    void model.load();
+    const timer = setInterval(() => {
+      if (model.overview?.settings.autoRefresh) void model.load();
+    }, 60 * 60 * 1000);
+    return () => {
+      unsubscribe();
+      clearInterval(timer);
+      renderScope?.abort();
+    };
+  }
+}
+
+function sameTheme(h: { name: string; colors: Record<string, string> }, t: RegistryTheme): boolean {
+  if (h.name.trim().toLowerCase() === t.name.trim().toLowerCase()) return true;
+  return Object.entries(t.colors).every(([k, v]) => h.colors[k]?.toLowerCase() === v.toLowerCase());
+}

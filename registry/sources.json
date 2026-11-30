@@ -1,0 +1,206 @@
+{
+  "$comment": "Curation for the registry. Every plugin and theme on tn-lorenz/awesome-learnharness is picked up automatically (scripts/registry/resolve.ts); entries here add relationships, notes and build instructions. 'from': 'release' installs the author's own latest GitHub release zip; 'from': 'build' builds the source at the latest commit in CI. Relationship fields: requires [{id, version}], recommends [{id, reason}], conflicts [{id, reason}] (shown in both directions), provides [capability tags; two enabled plugins with the same tag are reported as overlapping].",
+  "registryName": "LearnHarness community plugins",
+  "releaseRepo": "All-Light/learnharness-plugin-manager",
+  "releaseTag": "registry",
+  "awesomeRepo": "tn-lorenz/awesome-learnharness",
+  "plugins": [
+    {
+      "id": "plugin-manager",
+      "from": "build",
+      "repo": "self",
+      "homepage": "https://github.com/All-Light/learnharness-plugin-manager",
+      "tags": ["plugins", "themes", "manager"]
+    },
+    {
+      "id": "activity-heatmap",
+      "awesome": "learnhardness-activity-heatmap",
+      "repo": "Huskhd/learnharness-activity-heatmap",
+      "from": "release",
+      "provides": ["activity-calendar"],
+      "tags": ["statistics", "streaks"]
+    },
+    {
+      "id": "loom",
+      "awesome": "loom",
+      "name": "Loom",
+      "author": "iskander2953",
+      "unavailable": "Not published yet: the author has only shown it on Discord. It will become installable here once it has a public repository.",
+      "tags": ["listening", "audio"]
+    },
+    {
+      "id": "learning-path",
+      "awesome": "learning-path",
+      "repo": "kerr-mwv/learning-path-plugin",
+      "from": "release",
+      "provides": ["learning-path"],
+      "tags": ["learning paths", "curriculum"]
+    },
+    {
+      "id": "learnharness-git",
+      "awesome": "learnharness-git",
+      "repo": "heohlee/learnharness-git",
+      "from": "release",
+      "tags": ["backup", "sync"]
+    },
+    {
+      "id": "question-patterns",
+      "awesome": "question-patterns",
+      "repo": "sevenRevy/question-patterns",
+      "from": "release",
+      "tags": ["questions", "templates"]
+    },
+    {
+      "id": "meme-plugin",
+      "awesome": "meme-plugin",
+      "repo": "808arc/meme-plugin",
+      "from": "build",
+      "tags": ["fun"]
+    },
+    {
+      "id": "speak-english",
+      "awesome": "speak-english",
+      "repo": "wangdepin/speak-english-plugin",
+      "from": "release",
+      "tags": ["language", "speaking", "chinese"]
+    },
+    {
+      "id": "backdrop",
+      "awesome": "learnharness-backdrop",
+      "repo": "prinxipia/learnharness-backdrop",
+      "from": "release",
+      "tags": ["appearance", "background"]
+    },
+    {
+      "id": "rederive-lh",
+      "awesome": "rederive-lh",
+      "repo": "jayden-husein/rederive-lh",
+      "from": "release",
+      "tags": ["code", "repositories"]
+    },
+    {
+      "id": "sketch",
+      "awesome": "sketch",
+      "repo": "Jeshroop/learnharness-plugins",
+      "path": "sketch",
+      "from": "build",
+      "provides": ["whiteboard"],
+      "tags": ["drawing", "excalidraw"]
+    },
+    {
+      "id": "map",
+      "awesome": "map",
+      "repo": "Jeshroop/learnharness-plugins",
+      "path": "map",
+      "from": "build",
+      "tags": ["knowledge map", "evidence"]
+    },
+    {
+      "id": "formats",
+      "awesome": "formats",
+      "repo": "Jeshroop/learnharness-plugins",
+      "path": "formats",
+      "from": "build",
+      "tags": ["questions", "fill in the blank"]
+    },
+    {
+      "id": "anki-bridge",
+      "awesome": "learnharness-anki-bridge",
+      "repo": "Singh-Mehtab/learnharness-anki-bridge",
+      "from": "release",
+      "tags": ["anki", "flashcards"]
+    },
+    {
+      "id": "turn-chime",
+      "awesome": "Turn Chime",
+      "repo": "gabriel-603/turn-chime",
+      "from": "release",
+      "note": "Uses macOS alert sounds. The repository has no license file, so the package is downloaded straight from the author's release.",
+      "tags": ["sound", "notifications"]
+    },
+    {
+      "id": "zh-cn-language-pack-plus",
+      "awesome": "learnharness-zh-cn-language-pack",
+      "repo": "zdotta/learnharness-zh-plugin",
+      "from": "release",
+      "provides": ["ui-language"],
+      "tags": ["chinese", "translation", "language pack"]
+    },
+    {
+      "id": "learnharness-wikipedia",
+      "awesome": "learnharness-wikipedia",
+      "repo": "GGabrielDev/learnharness-wikipedia",
+      "from": "release",
+      "tags": ["wikipedia", "sources"]
+    },
+    {
+      "id": "math-formula",
+      "awesome": "learnharness-math-integration",
+      "repo": "GGabrielDev/learnharness-math-integration",
+      "from": "build",
+      "tags": ["math", "latex", "questions"]
+    },
+    {
+      "id": "auto-theme",
+      "awesome": "learnharness-auto-theme",
+      "repo": "AnDr-WaY/learnharness-auto-theme",
+      "from": "release",
+      "provides": ["theme-switching"],
+      "note": "Switches between your light and dark theme with the system. A theme you apply from the Themes tab can be replaced when the system appearance changes.",
+      "tags": ["appearance", "dark mode"]
+    },
+    {
+      "id": "chess",
+      "awesome": "chess-learnharness",
+      "repo": "Doshhhh/chess-learnharness",
+      "from": "release",
+      "tags": ["chess", "games", "stockfish"]
+    },
+    {
+      "id": "roadmap",
+      "awesome": "roadmap-learnharness",
+      "repo": "Doshhhh/roadmap-learnharness",
+      "from": "release",
+      "beta": true,
+      "provides": ["learning-path"],
+      "conflicts": [
+        {
+          "id": "learning-path",
+          "reason": "Roadmap is a fork of Learning Paths with the same Architect agent and session tools. On first start it copies your Learning Paths data; after checking it, disable Learning Paths."
+        }
+      ],
+      "tags": ["learning paths", "roadmap", "curriculum"]
+    },
+    {
+      "id": "statistics",
+      "awesome": "statistics-learnharness",
+      "repo": "Doshhhh/statistics-learnharness",
+      "from": "release",
+      "beta": true,
+      "provides": ["activity-calendar"],
+      "recommends": [
+        { "id": "roadmap", "reason": "Each roadmap automatically becomes a Statistics topic." },
+        { "id": "learning-path", "reason": "Learning paths automatically become Statistics topics." }
+      ],
+      "tags": ["statistics", "progress"]
+    },
+    {
+      "id": "paste-images",
+      "awesome": "paste-images-learnharness",
+      "repo": "Doshhhh/paste-images-learnharness",
+      "from": "release",
+      "beta": true,
+      "tags": ["images", "screenshots", "clipboard"]
+    },
+    {
+      "id": "gamification",
+      "repo": "All-Light/learnharness-gamification",
+      "from": "release",
+      "tags": ["streaks", "motivation", "reminders"]
+    }
+  ],
+  "themes": [
+    { "awesome": "GitHub dark", "file": "themes/github-dark.json" },
+    { "awesome": "aetheria", "file": "themes/aetheria.json" }
+  ]
+}

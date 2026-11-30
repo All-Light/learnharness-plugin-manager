@@ -1,0 +1,35 @@
+{
+  "name": "learnharness-plugin-manager",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Browse, install, update and remove LearnHarness community plugins and themes with one click, with dependency and conflict checks.",
+  "scripts": {
+    "sdk": "node scripts/setup-sdk.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "install:local": "npm run build && node scripts/install-plugin-local.mjs",
+    "keygen": "node scripts/keygen.mjs",
+    "registry:check": "tsx scripts/registry/check-awesome.ts",
+    "registry:resolve": "tsx scripts/registry/resolve.ts",
+    "registry:build-source": "tsx scripts/registry/build-source.ts",
+    "registry:assemble": "tsx scripts/registry/assemble.ts"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@types/node": "^24.13.3",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.12",
+    "typebox": "^1.4.7",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

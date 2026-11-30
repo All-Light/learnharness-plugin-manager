@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.sdk/
+release/
+data/
+.env
+.env.*
+out/
+registry-out/
