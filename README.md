@@ -115,6 +115,10 @@ npm run install:local -- "<plugins folder>"   # build and install into a LearnHa
 Test with a scratch profile, never your real one:
 `LH_DATA_DIR=<scratch>/data LH_AUTH_FILE=<scratch>/auth.json`.
 
+To try the manager against a registry you serve yourself, start LearnHarness with
+`PLUGIN_MANAGER_REGISTRY_URL=https://…/registry.json`. The registry must still be
+signed with the key in `src/registry-key.ts`.
+
 Registry pipeline locally (`GITHUB_TOKEN` avoids rate limits):
 
 ```sh

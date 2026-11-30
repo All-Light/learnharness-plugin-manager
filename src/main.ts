@@ -190,7 +190,8 @@ class Model {
     const installed = new Map<string, InstalledEntry>();
     for (const h of this.hostPlugins) {
       const d = disk.get(h.id);
-      const version = h.manifest?.version ?? d?.version;
+      // The disk is the truth: after an update the host reports the old version until restart.
+      const version = d?.version ?? h.manifest?.version;
       if (!version) continue;
       installed.set(h.id, {
         id: h.id,
@@ -212,7 +213,7 @@ class Model {
     for (const h of this.hostPlugins) {
       if (h.origin !== "community") continue;
       const p = this.catalogById().get(h.id);
-      const version = h.manifest?.version ?? disk.get(h.id)?.version;
+      const version = disk.get(h.id)?.version ?? h.manifest?.version;
       if (p?.package && p.version && version && isNewer(p.version, version) && disk.get(h.id)?.mode !== "developer")
         out.push({ plugin: p, from: version });
     }
@@ -334,11 +335,20 @@ export function activate(ctx: PluginFrontendContext) {
     }
     if (needsTrust) body.push(trustNotice());
     // Only already-enabled plugins can be switched off; a conflict inside the plan itself can only be accepted.
-    const disable = [...new Set(plan.conflicts.filter((c) => !c.otherInPlan).map((c) => c.other))];
+    // Switching one off also switches off the plugins that need it, so nothing is left broken.
+    const world = model.world();
+    const inPlan = new Set(plan.steps.map((s) => s.id));
+    const conflicting = [...new Set(plan.conflicts.filter((c) => !c.otherInPlan).map((c) => c.other))];
+    const dependents = conflicting
+      .flatMap((id) => planDisable(world, id).map((d) => d.id))
+      .filter((id) => !inPlan.has(id) && !conflicting.includes(id));
+    const disable = [...new Set([...dependents, ...conflicting])];
+    const blocked = dependents.some((id) => inPlan.has(id));
     const choices: { label: string; value: "swap" | "anyway" | "cancel"; variant?: "default" | "outline" }[] = [];
-    if (disable.length) {
-      const names = disable.map((id) => model.world().installed.get(id)?.name ?? id).join(", ");
-      choices.push({ label: `Disable ${names} and ${verb.toLowerCase()}`, value: "swap", variant: "default" });
+    if (conflicting.length && !blocked) {
+      const nameOf = (id: string) => world.installed.get(id)?.name ?? id;
+      const also = dependents.length ? ` (and ${[...new Set(dependents)].map(nameOf).join(", ")}, which need${dependents.length === 1 ? "s" : ""} it)` : "";
+      choices.push({ label: `Disable ${conflicting.map(nameOf).join(", ")}${also} and ${verb.toLowerCase()}`, value: "swap", variant: "default" });
       choices.push({ label: `${verb} anyway`, value: "anyway" });
     } else {
       choices.push({ label: needsTrust ? `I understand, ${verb.toLowerCase()}` : `${verb} anyway`, value: "anyway", variant: "default" });
@@ -389,7 +399,10 @@ export function activate(ctx: PluginFrontendContext) {
     const extra = plan.steps.filter((s) => s.id !== plan.target).map((s) => s.name);
     let text = `${target?.name ?? plan.target} ${verbPast}${extra.length ? `, together with ${extra.join(", ")}` : ""}.`;
     if (plan.steps.some((s) => model.restartNeeded.has(s.id))) text += " Restart LearnHarness to load the new version.";
-    const suggestions = plan.suggestions.filter((s) => s.installable).map((s) => s.name);
+    const world = model.world();
+    const suggestions = plan.suggestions
+      .filter((s) => s.installable && !planInstall(world, s.id).conflicts.length)
+      .map((s) => s.name);
     if (suggestions.length) text += ` Works well with: ${suggestions.join(", ")}.`;
     return text;
   };
@@ -701,7 +714,7 @@ export function activate(ctx: PluginFrontendContext) {
         notes.push(
           el("div", {
             className: "pm-msg pm-msg-info",
-            text: `Restart LearnHarness to finish updating ${names.join(", ")}.`,
+            text: `Restart LearnHarness to finish the changes to ${names.join(", ")}.`,
           }),
         );
       }
@@ -745,7 +758,7 @@ export function activate(ctx: PluginFrontendContext) {
     function pluginCard(p: CatalogPlugin | undefined, h: HostPlugin | undefined): HTMLElement {
       const id = p?.id ?? h!.id;
       const disk = model.diskById().get(id);
-      const installedVersion = h?.manifest?.version ?? disk?.version;
+      const installedVersion = h ? (disk?.version ?? h.manifest?.version) : undefined;
       const name = h?.manifest?.name ?? p?.name ?? id;
       const card = el("article", { className: "pm-card" });
       const title = el("div", { className: "pm-card-title" }, el("h3", { text: name }));
@@ -802,9 +815,9 @@ export function activate(ctx: PluginFrontendContext) {
         if (updatable) button(actions, `Update to ${p!.version}`, () => install(id), "default");
         if (h.enabled) button(actions, "Disable", () => disable(id));
         else button(actions, "Enable", () => enable(id), updatable ? "outline" : "default");
-        if (disk?.mode === "managed" && id !== model.overview?.selfId) {
+        if (disk?.mode === "managed") {
           if (disk.hasPrevious) button(actions, `Roll back to ${disk.previousVersion ?? "previous"}`, () => rollBack(id), "ghost");
-          button(actions, "Uninstall", () => uninstall(id), "ghost");
+          if (id !== model.overview?.selfId) button(actions, "Uninstall", () => uninstall(id), "ghost");
         }
       });
       return card;

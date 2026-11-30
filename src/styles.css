@@ -34,7 +34,7 @@
 .pm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.875rem; }
 .pm-stack { display: flex; flex-direction: column; gap: 8px; }
 .pm-source { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
-.pm-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pm-form { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pm-form label { font-size: 0.875rem; font-weight: 500; }
 .pm-form input { flex: 1 1 220px; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); font: inherit; font-size: 0.875rem; }
 .pm-swatch { border: 1px solid; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }

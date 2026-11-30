@@ -59,7 +59,13 @@ export function activate(ctx: PluginBackendContext) {
     selfId: ctx.manifest.id,
     keptDirectory: path.join(ctx.dataDirectory, "kept"),
   });
-  const registries = new Registries({ dataDirectory: ctx.dataDirectory });
+  // PLUGIN_MANAGER_REGISTRY_URL points the official registry elsewhere for testing;
+  // it must still be signed with the built-in key.
+  const registryOverride = process.env.PLUGIN_MANAGER_REGISTRY_URL;
+  const registries = new Registries({
+    dataDirectory: ctx.dataDirectory,
+    ...(registryOverride?.startsWith("https://") ? { officialUrl: registryOverride } : {}),
+  });
   const github = new GitHubInstalls({ dataDirectory: ctx.dataDirectory, installer });
   const layoutOk = path.basename(dist) === "dist" && path.basename(path.dirname(dist)) === ctx.manifest.id;
 
