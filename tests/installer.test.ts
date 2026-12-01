@@ -229,3 +229,16 @@ test("GitHub helpers", () => {
   assert.throws(() => pickAsset([asset("a.zip"), asset("b.zip")]), /several zips/);
   assert.throws(() => pickAsset([asset("notes.txt")]), /no plugin \.zip/);
 });
+
+test("registry: download counts and release-file identity round-trip; bad values rejected", () => {
+  const entry = {
+    ...doc.plugins[0],
+    downloads: 1234,
+    source: { kind: "release", repo: "a/b", ref: "v1", asset: { id: 42, updatedAt: "2026-11-30T00:00:00Z" } },
+  };
+  const parsed = parseRegistry({ ...doc, plugins: [entry] }).plugins[0]!;
+  assert.equal(parsed.downloads, 1234);
+  assert.deepEqual(parsed.source?.asset, { id: 42, updatedAt: "2026-11-30T00:00:00Z" });
+  assert.throws(() => parseRegistry({ ...doc, plugins: [{ ...entry, downloads: -1 }] }), /downloads/);
+  assert.throws(() => parseRegistry({ ...doc, plugins: [{ ...entry, source: { ...entry.source, asset: { id: "x" } } }] }), /source\.asset/);
+});

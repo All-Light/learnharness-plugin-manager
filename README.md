@@ -13,6 +13,7 @@ Install this one plugin by hand; it handles every other plugin from then on.
 - **Conflicts.** Plugins that clash (for example Roadmap, a fork of Learning Paths) or that
   do the same job (two activity calendars) are flagged before you install. You choose
   **Disable the other one and install**, **Install anyway**, or **Cancel**.
+- **Download counts** on every plugin, and a "Most downloaded" sort.
 - **Updates.** An Updates tab with **Update all**. The previous version is kept and you can
   **Roll back**.
 - **Uninstall keeps your data.** A plugin's settings and records are set aside and come
@@ -51,6 +52,15 @@ authors' GitHub releases ──┘        builds source-only plugins       + bui
 - Plugins that only publish source code are **built by GitHub Actions** at an exact commit
   and hosted on the `registry` release. Third-party builds run in a job without secrets
   or write access. A separate job, which runs no plugin code, re-inspects every zip and signs.
+- Each run only does work for what changed. An author's release zip is downloaded
+  again only when GitHub reports a different file (asset id, upload time, size), and
+  source builds run only for new commits. If the finished list is identical to the
+  published one, nothing is uploaded, and scheduled runs skip the test job.
+  This also keeps the registry from inflating authors' download counts.
+- **Download counts** come from GitHub's own counter on each release file, summed
+  over all releases. For plugins installed from an author's release, that counts
+  every download of the file, not only the Plugin Manager's. Nothing is reported
+  from users' machines.
 - `registry/sources.json` adds what the list can't say: relationships, notes and build
   settings. Entries on the awesome list that are not curated yet are added automatically.
   Each run writes a coverage report to the workflow summary, mapping every list entry

@@ -600,6 +600,7 @@ export function activate(ctx: PluginFrontendContext) {
   function mountView(container: HTMLElement, signal: AbortSignal) {
     let tab: Tab = "discover";
     let query = "";
+    let sort: "popular" | "name" = "popular";
     const root = el("div", { className: "pm" });
     const tabs = el("div", { className: "pm-tabs", attrs: { role: "tablist" } });
     const search = el("input", {
@@ -767,6 +768,13 @@ export function activate(ctx: PluginFrontendContext) {
       if (author) meta.append(el("span", { text: `by ${author}` }));
       const shownVersion = installedVersion ?? p?.version;
       if (shownVersion) meta.append(el("span", { text: `v${shownVersion}` }));
+      if (p?.downloads !== undefined)
+        meta.append(
+          el("span", {
+            text: `↓ ${formatCount(p.downloads)}`,
+            attrs: { title: `${p.downloads.toLocaleString()} downloads of this plugin's release files on GitHub` },
+          }),
+        );
       if (p?.license) meta.append(el("span", { text: p.license }));
       if (p?.homepage) meta.append(link(p.homepage, "Source"));
       const badges = el("div", { className: "pm-badges" });
@@ -833,13 +841,36 @@ export function activate(ctx: PluginFrontendContext) {
       const plugins = o.plugins
         .filter((p) => p.id !== o.selfId || !hosts.has(p.id))
         .filter((p) => matches(p.name, p.id, p.description, p.author, ...(p.tags ?? [])))
-        .sort((a, b) => Number(!a.package) - Number(!b.package) || a.name.localeCompare(b.name));
+        .sort(
+          (a, b) =>
+            Number(!a.package) - Number(!b.package) ||
+            (sort === "popular" ? (b.downloads ?? 0) - (a.downloads ?? 0) : 0) ||
+            a.name.localeCompare(b.name),
+        );
       const official = o.registries.find((r) => r.official);
+      const sortSelect = el("select", { className: "pm-sort", attrs: { "aria-label": "Sort plugins" } });
+      for (const [value, label] of [
+        ["popular", "Most downloaded"],
+        ["name", "Name"],
+      ] as const) {
+        const option = el("option", { text: label, attrs: { value } });
+        option.selected = sort === value;
+        sortSelect.append(option);
+      }
+      sortSelect.addEventListener("change", () => {
+        sort = sortSelect.value === "name" ? "name" : "popular";
+        render();
+      });
       body.append(
-        el("p", {
-          className: "pm-summary",
-          text: `${o.plugins.length} plugins and ${o.themes.length} themes${official?.generatedAt ? ` · list built ${ago(official.generatedAt)}` : ""} · checked ${ago(official?.fetchedAt)}`,
-        }),
+        el(
+          "div",
+          { className: "pm-row pm-summary-row" },
+          el("p", {
+            className: "pm-summary",
+            text: `${o.plugins.length} plugins and ${o.themes.length} themes${official?.generatedAt ? ` · list built ${ago(official.generatedAt)}` : ""} · checked ${ago(official?.fetchedAt)}`,
+          }),
+          el("label", { className: "pm-summary" }, "Sort: ", sortSelect),
+        ),
       );
       if (!plugins.length) body.append(el("p", { className: "pm-empty", text: query ? "No plugin matches your search." : "The plugin list is empty. Try Refresh." }));
       const grid = el("div", { className: "pm-grid" });
@@ -1078,6 +1109,13 @@ export function activate(ctx: PluginFrontendContext) {
       renderScope?.abort();
     };
   }
+}
+
+/** 950 → "950", 1234 → "1.2k", 25300 → "25k", 1200000 → "1.2M". */
+export function formatCount(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${n < 10_000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") : Math.round(n / 1000)}k`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
 }
 
 function sameTheme(h: { name: string; colors: Record<string, string> }, t: RegistryTheme): boolean {

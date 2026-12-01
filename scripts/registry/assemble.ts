@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { OUT, inspectZip, previousRegistry, readSources, sha256, writeJson } from "./lib.ts";
+import { OUT, inspectZip, previousRegistryDoc, readSources, sha256, writeJson } from "./lib.ts";
 import type { Resolved, ResolvedPlugin } from "./resolve.ts";
 import { parseRegistry, type RegistryPlugin } from "../../src/shared/registry.ts";
 import { REGISTRY_PUBLIC_KEY } from "../../src/registry-key.ts";
@@ -25,7 +25,8 @@ const resolved: Resolved = JSON.parse(fs.readFileSync(path.join(OUT, "resolved.j
 const publish = path.join(OUT, "publish");
 fs.rmSync(publish, { recursive: true, force: true });
 fs.mkdirSync(publish, { recursive: true });
-const previous = await previousRegistry();
+const previousDoc = await previousRegistryDoc();
+const previous = new Map(previousDoc?.plugins.map((p) => [p.id, p]) ?? []);
 const assetUrl = (name: string) => `https://github.com/${sources.releaseRepo}/releases/download/${sources.releaseTag}/${name}`;
 
 const plugins: RegistryPlugin[] = [];
@@ -86,6 +87,14 @@ const registry = parseRegistry({
   plugins: unique,
   themes: resolved.themes,
 });
+// Nothing changed (same plugins, packages, counts and themes): publish nothing.
+const content = (r: { name: string; plugins: unknown; themes: unknown }) => JSON.stringify([r.name, r.plugins, r.themes]);
+const changed = !previousDoc || content(previousDoc) !== content(registry) || fs.readdirSync(publish).length > 0;
+if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `changed=${changed}\n`);
+if (!changed) {
+  console.log("[assemble] the registry is unchanged; nothing to publish");
+  process.exit(0);
+}
 const bytes = Buffer.from(`${JSON.stringify(registry, null, 1)}\n`);
 fs.writeFileSync(path.join(publish, "registry.json"), bytes);
 

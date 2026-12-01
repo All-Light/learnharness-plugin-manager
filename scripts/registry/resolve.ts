@@ -11,14 +11,34 @@
  * Writes registry-out/resolved.json, registry-out/matrix.json and a coverage
  * report (registry-out/coverage.md) mapping every awesome-list row to an entry.
  *
+ * A release zip is only downloaded when GitHub reports a different file than
+ * the one checked last time (asset id, update time, size), so the registry
+ * does not inflate authors' download counts or redo work every run.
+ * Download counts (GitHub's own per-file counters, summed over all releases)
+ * are recorded for every installable plugin.
+ *
  * Env: GITHUB_TOKEN (rate limits), GITHUB_SHA (this repo's commit, for "self"),
- *      FORCE_REBUILD=1 (ignore previously published builds).
+ *      FORCE_REBUILD=1 (rebuild and re-download everything).
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { parseAwesome, type AwesomeRow } from "./awesome.ts";
-import { OUT, ROOT, download, gh, inspectZip, keyOf, previousRegistry, readSources, sha256, writeJson, type SourcePlugin } from "./lib.ts";
+import {
+  OUT,
+  ROOT,
+  allReleases,
+  download,
+  gh,
+  inspectZip,
+  keyOf,
+  pluginZips,
+  previousRegistry,
+  readSources,
+  sha256,
+  writeJson,
+  type SourcePlugin,
+} from "./lib.ts";
 import { parseTheme, type RegistryPlugin, type RegistryTheme } from "../../src/shared/registry.ts";
 
 export interface BuildJob {
@@ -64,11 +84,37 @@ function rowFor(rows: AwesomeRow[], s: SourcePlugin): AwesomeRow | undefined {
 }
 
 function pickZip(assets: any[], pattern?: string): any | undefined {
-  const zips = assets.filter((a) => /\.zip$/i.test(a.name) && !/source|src/i.test(a.name));
-  if (pattern) return zips.find((a) => new RegExp(pattern).test(a.name));
+  const zips = pluginZips(assets, pattern);
+  if (pattern) return zips[0];
   if (zips.length === 1) return zips[0];
   const versioned = zips.filter((a) => /\d+\.\d+\.\d+/.test(a.name));
   return versioned.length === 1 ? versioned[0] : undefined;
+}
+
+/**
+ * GitHub's download counters, summed over every release: authors' releases for
+ * plugins installed from them, this repository's registry release for plugins
+ * built here. Counts every download of those files, not only the manager's.
+ */
+async function countDownloads(plugins: ResolvedPlugin[], zipPattern: Map<string, string | undefined>) {
+  const ours = (await gh(`repos/${selfRepo}/releases/tags/${sources.releaseTag}`))?.assets ?? [];
+  for (const p of plugins) {
+    try {
+      if (p.source?.kind === "release") {
+        let total = 0;
+        for (const release of await allReleases(p.source.repo))
+          for (const a of pluginZips(release.assets ?? [], zipPattern.get(p.id))) total += a.download_count ?? 0;
+        p.downloads = total;
+      } else if (p.source?.kind === "build") {
+        const own = new RegExp(`^${p.id.replace(/[^a-z0-9-]/g, "")}-\\d+\\.\\d+\\.\\d+-[0-9a-f]{7}\\.zip$`);
+        p.downloads = ours
+          .filter((a: any) => own.test(a.name) || (p.id === "plugin-manager" && a.name === "plugin-manager.zip"))
+          .reduce((sum: number, a: any) => sum + (a.download_count ?? 0), 0);
+      }
+    } catch (error) {
+      console.log(`[resolve] could not count downloads for ${p.id}: ${(error as Error).message}`);
+    }
+  }
 }
 
 async function main() {
@@ -97,6 +143,8 @@ async function main() {
 
   const plugins: ResolvedPlugin[] = [];
   const builds: BuildJob[] = [];
+  /** Release-asset pattern per plugin id, for counting downloads. */
+  const zipPattern = new Map<string, string | undefined>();
   const coverage: string[] = [];
 
   for (const s of all) {
@@ -153,6 +201,38 @@ async function main() {
         const asset = release && pickZip(release.assets ?? [], s.asset);
         if (asset) {
           from = "release";
+          const identity = { id: asset.id as number, updatedAt: asset.updated_at as string };
+          const old = s.id ? previous.get(s.id) : undefined;
+          if (
+            !forceRebuild &&
+            old?.package &&
+            old.version &&
+            old.source?.kind === "release" &&
+            // Entries published before identities were recorded match on URL and size alone.
+            (old.source.asset
+              ? old.source.asset.id === identity.id && old.source.asset.updatedAt === identity.updatedAt
+              : true) &&
+            old.package.url === asset.browser_download_url &&
+            old.package.size === asset.size
+          ) {
+            // Same file as last time: reuse what was checked then, keep curation current.
+            plugins.push({
+              ...base(),
+              id: old.id,
+              name: old.name,
+              description: old.description,
+              ...(old.author ? { author: old.author } : {}),
+              homepage,
+              ...(license ? { license } : {}),
+              version: old.version,
+              ...(old.minAppVersion ? { minAppVersion: old.minAppVersion } : {}),
+              package: old.package,
+              source: { kind: "release", repo, ref: release.tag_name, ...(s.path ? { path: s.path } : {}), asset: identity },
+            });
+            zipPattern.set(old.id, s.asset);
+            coverage.push(`| ${label} | \`${old.id}\` | release ${release.tag_name} (${asset.name}, unchanged) |`);
+            continue;
+          }
           const bytes = await download(asset.browser_download_url);
           const { root, manifest } = inspectZip(bytes);
           if (s.id && manifest.id !== s.id) throw new Error(`release zip is for “${manifest.id}”, expected “${s.id}”`);
@@ -167,9 +247,10 @@ async function main() {
             version: manifest.version,
             minAppVersion: manifest.minAppVersion,
             package: { url: asset.browser_download_url, sha256: sha256(bytes), size: bytes.byteLength, root },
-            source: { kind: "release", repo, ref: release.tag_name, ...(s.path ? { path: s.path } : {}) },
+            source: { kind: "release", repo, ref: release.tag_name, ...(s.path ? { path: s.path } : {}), asset: identity },
           });
-          coverage.push(`| ${label} | \`${manifest.id}\` | release ${release.tag_name} (${asset.name}) |`);
+          zipPattern.set(manifest.id, s.asset);
+          coverage.push(`| ${label} | \`${manifest.id}\` | release ${release.tag_name} (${asset.name}, downloaded) |`);
           continue;
         }
         if (from === "release") throw new Error("the latest release has no plugin zip");
@@ -200,6 +281,8 @@ async function main() {
       fallback((error as Error).message);
     }
   }
+
+  await countDownloads(plugins, zipPattern);
 
   // Themes: every JSON file in the awesome list's themes/ folder.
   const themes: RegistryTheme[] = [];

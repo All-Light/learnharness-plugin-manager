@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRegistry, type RegistryPlugin, type Relations } from "../../src/shared/registry.ts";
+import { parseRegistry, type Registry, type RegistryPlugin, type Relations } from "../../src/shared/registry.ts";
 import { verifySignature } from "../../src/registries.ts";
 import { REGISTRY_PUBLIC_KEY, REGISTRY_URL } from "../../src/registry-key.ts";
 import { findPackageRoot, readZip } from "../../src/zip.ts";
@@ -102,15 +102,38 @@ export function keyOf(repo: string, sub?: string): string {
   return `${repo}${sub ? `-${sub}` : ""}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-/** The currently published registry (signature-checked), by plugin id. */
-export async function previousRegistry(): Promise<Map<string, RegistryPlugin>> {
+/** The currently published registry, signature-checked; undefined if there is none. */
+export async function previousRegistryDoc(): Promise<Registry | undefined> {
   try {
     const [doc, sig] = await Promise.all([download(REGISTRY_URL, 8 * 1024 * 1024), download(`${REGISTRY_URL}.sig`, 1024)]);
     if (!verifySignature(doc, new TextDecoder().decode(sig), REGISTRY_PUBLIC_KEY)) throw new Error("bad signature");
-    const registry = parseRegistry(JSON.parse(new TextDecoder().decode(doc)));
-    return new Map(registry.plugins.map((p) => [p.id, p]));
+    return parseRegistry(JSON.parse(new TextDecoder().decode(doc)));
   } catch (error) {
     console.log(`[registry] no usable previous registry (${(error as Error).message})`);
-    return new Map();
+    return undefined;
   }
+}
+
+/** The currently published registry's plugins, by id. */
+export async function previousRegistry(): Promise<Map<string, RegistryPlugin>> {
+  return new Map((await previousRegistryDoc())?.plugins.map((p) => [p.id, p]) ?? []);
+}
+
+/** Every release of a repository (newest first), following pagination. */
+export async function allReleases(repo: string): Promise<any[]> {
+  const out: any[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const batch = await gh(`repos/${repo}/releases?per_page=100&page=${page}`);
+    if (!Array.isArray(batch) || !batch.length) break;
+    out.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return out;
+}
+
+/** Plugin zips among a release's files: .zip, not a source archive, optionally matching a pattern. */
+export function pluginZips(assets: any[], pattern?: string): any[] {
+  return assets.filter(
+    (a) => /\.zip$/i.test(a.name) && !/source|src/i.test(a.name) && (!pattern || new RegExp(pattern).test(a.name)),
+  );
 }

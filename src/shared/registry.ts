@@ -81,7 +81,16 @@ export interface RegistryPlugin extends Relations {
   package?: PackageRef;
   /** Why `package` is missing (shown instead of an Install button). */
   unavailable?: string;
-  source?: { kind: "release" | "build"; repo: string; ref: string; path?: string };
+  /** Downloads of this plugin's packages across all its releases (GitHub's counter). */
+  downloads?: number;
+  source?: {
+    kind: "release" | "build";
+    repo: string;
+    ref: string;
+    path?: string;
+    /** Identity of the author's release file when it was checked, so unchanged files are not downloaded again. */
+    asset?: { id: number; updatedAt: string };
+  };
 }
 
 export interface RegistryTheme {
@@ -219,8 +228,22 @@ export function parsePlugin(raw: unknown, where: string): RegistryPlugin {
     const s = raw.source;
     if (!isObject(s) || (s.kind !== "release" && s.kind !== "build") || !str(s.repo, 200) || !str(s.ref, 200) || !optStr(s.path, 200))
       fail(where, "source");
-    source = { kind: s.kind, repo: s.repo as string, ref: s.ref as string, ...(s.path ? { path: s.path as string } : {}) };
+    let asset: { id: number; updatedAt: string } | undefined;
+    if (s.asset !== undefined) {
+      const a = s.asset;
+      if (!isObject(a) || !Number.isSafeInteger(a.id) || !str(a.updatedAt, 64)) fail(where, "source.asset");
+      asset = { id: a.id as number, updatedAt: a.updatedAt as string };
+    }
+    source = {
+      kind: s.kind,
+      repo: s.repo as string,
+      ref: s.ref as string,
+      ...(s.path ? { path: s.path as string } : {}),
+      ...(asset ? { asset } : {}),
+    };
   }
+  if (raw.downloads !== undefined && (!Number.isSafeInteger(raw.downloads) || (raw.downloads as number) < 0))
+    fail(where, "downloads");
   return {
     id: raw.id,
     name: raw.name,
@@ -234,6 +257,7 @@ export function parsePlugin(raw: unknown, where: string): RegistryPlugin {
     ...(raw.version ? { version: raw.version as string } : {}),
     ...(raw.minAppVersion ? { minAppVersion: raw.minAppVersion as string } : {}),
     ...(pkg ? { package: pkg } : { unavailable: raw.unavailable as string }),
+    ...(raw.downloads !== undefined ? { downloads: raw.downloads as number } : {}),
     ...(source ? { source } : {}),
     ...parseRelations(
       { requires: raw.requires, recommends: raw.recommends, conflicts: raw.conflicts, provides: raw.provides },

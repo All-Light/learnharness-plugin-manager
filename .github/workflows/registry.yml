@@ -30,6 +30,8 @@ permissions:
 
 jobs:
   test:
+    # Scheduled runs only refresh the list; the code is tested when it changes.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +47,7 @@ jobs:
 
   resolve:
     needs: test
+    if: always() && (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
@@ -133,10 +136,12 @@ jobs:
             cp -r "$d"/. "registry-out/builds/$key/"
           done
       - name: Assemble and sign
+        id: assemble
         run: npx tsx scripts/registry/assemble.ts
         env:
           REGISTRY_SIGNING_KEY: ${{ secrets.REGISTRY_SIGNING_KEY }}
       - name: Upload to the registry release
+        if: steps.assemble.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
