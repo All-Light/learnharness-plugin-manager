@@ -41,6 +41,10 @@ interface CacheEntry {
   fetchedAt: string;
   signed: boolean;
   registry: Registry;
+  /** Plugin Manager version that parsed and saved this copy. A copy saved by
+   * another version may lack fields that version did not know, so it is
+   * downloaded again (and shown until the new copy arrives). */
+  writtenBy?: string;
 }
 
 export interface CatalogPlugin extends RegistryPlugin {
@@ -73,6 +77,8 @@ export class Registries {
       officialUrl?: string;
       officialKey?: string;
       now?: () => number;
+      /** This Plugin Manager's version, recorded in the cache. */
+      version?: string;
     },
   ) {}
 
@@ -92,7 +98,12 @@ export class Registries {
       for (const [url, entry] of Object.entries(raw ?? {})) {
         try {
           const e = entry as CacheEntry;
-          cache[url] = { fetchedAt: String(e.fetchedAt), signed: !!e.signed, registry: parseRegistry(e.registry) };
+          cache[url] = {
+            fetchedAt: String(e.fetchedAt),
+            signed: !!e.signed,
+            registry: parseRegistry(e.registry),
+            ...(typeof e.writtenBy === "string" ? { writtenBy: e.writtenBy } : {}),
+          };
         } catch {
           /* drop a cache entry this version cannot read */
         }
@@ -130,7 +141,12 @@ export class Registries {
     } catch {
       throw new Error("The registry is not valid JSON.");
     }
-    return { fetchedAt: new Date((this.options.now ?? Date.now)()).toISOString(), signed, registry: parseRegistry(raw) };
+    return {
+      fetchedAt: new Date((this.options.now ?? Date.now)()).toISOString(),
+      signed,
+      registry: parseRegistry(raw),
+      ...(this.options.version ? { writtenBy: this.options.version } : {}),
+    };
   }
 
   /** Re-download registries that are stale (or all of them with `force`). */
@@ -143,7 +159,8 @@ export class Registries {
       await Promise.all(
         sources.map(async (source) => {
           const cached = cache[source.url];
-          if (!options.force && cached && now - Date.parse(cached.fetchedAt) < STALE_MS) return;
+          const sameVersion = cached?.writtenBy === this.options.version;
+          if (!options.force && cached && sameVersion && now - Date.parse(cached.fetchedAt) < STALE_MS) return;
           try {
             cache[source.url] = await this.fetchOne(source, options.signal);
             delete this.errors[source.url];

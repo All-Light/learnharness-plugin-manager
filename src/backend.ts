@@ -64,6 +64,7 @@ export function activate(ctx: PluginBackendContext) {
   const registryOverride = process.env.PLUGIN_MANAGER_REGISTRY_URL;
   const registries = new Registries({
     dataDirectory: ctx.dataDirectory,
+    version: ctx.manifest.version,
     ...(registryOverride?.startsWith("https://") ? { officialUrl: registryOverride } : {}),
   });
   const github = new GitHubInstalls({ dataDirectory: ctx.dataDirectory, installer });

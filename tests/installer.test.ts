@@ -242,3 +242,29 @@ test("registry: download counts and release-file identity round-trip; bad values
   assert.throws(() => parseRegistry({ ...doc, plugins: [{ ...entry, downloads: -1 }] }), /downloads/);
   assert.throws(() => parseRegistry({ ...doc, plugins: [{ ...entry, source: { ...entry.source, asset: { id: "x" } } }] }), /source\.asset/);
 });
+
+test("registry cache saved by another Plugin Manager version is downloaded again, even when fresh", async () => {
+  const { bytes, sig, key } = signedRegistry(doc);
+  const url = "https://example.test/registry.json";
+  let fetches = 0;
+  const make = (version: string) =>
+    new Registries({
+      dataDirectory: path.join(tmp, "data"),
+      officialUrl: url,
+      officialKey: key,
+      version,
+      fetchImpl: async (u) => {
+        if (u === url) fetches++;
+        return new Response((u === url ? bytes : Buffer.from(sig)) as BodyInit);
+      },
+    });
+  const v1 = make("0.1.0");
+  await v1.refresh([v1.official()]);
+  await v1.refresh([v1.official()]);
+  assert.equal(fetches, 1, "same version: the fresh copy is reused");
+  const v2 = make("0.2.0");
+  await v2.refresh([v2.official()]);
+  assert.equal(fetches, 2, "new version: downloaded again");
+  await v2.refresh([v2.official()]);
+  assert.equal(fetches, 2);
+});
