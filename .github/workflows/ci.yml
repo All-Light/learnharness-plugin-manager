@@ -1,0 +1,65 @@
+# Checks every pull request and every push. Branch protection on main requires
+# the "checks" job to pass before a pull request can be merged.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # .sdk/ holds the LearnHarness plugin API types (generated with npm run sdk, committed).
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Package is installable
+        run: |
+          npx tsx -e '
+            import { zipSync } from "fflate";
+            import fs from "node:fs";
+            import path from "node:path";
+            import { inspectZip } from "./scripts/registry/lib.ts";
+            const files = {};
+            const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); e.isDirectory() ? walk(f) : (files["plugin-manager/dist/" + path.relative("dist", f)] = fs.readFileSync(f)); } };
+            walk("dist");
+            const { manifest } = inspectZip(zipSync(files));
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (manifest.version !== pkg.version) throw new Error(`manifest.json ${manifest.version} != package.json ${pkg.version}`);
+            console.log(`ok: ${manifest.id} ${manifest.version}`);
+          '
+      - name: Registry sources are valid
+        run: |
+          npx tsx -e '
+            import { readSources } from "./scripts/registry/lib.ts";
+            import { parseRelations } from "./src/shared/registry.ts";
+            const s = readSources();
+            const ids = new Set();
+            for (const p of s.plugins) {
+              if (p.id && ids.has(p.id)) throw new Error(`duplicate id ${p.id}`);
+              ids.add(p.id);
+              parseRelations({ requires: p.requires, recommends: p.recommends, conflicts: p.conflicts, provides: p.provides }, p.id);
+            }
+            console.log(`ok: ${s.plugins.length} sources`);
+          '
