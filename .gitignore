@@ -1,6 +1,5 @@
 node_modules/
 dist/
-.sdk/
 release/
 data/
 .env
