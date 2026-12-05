@@ -10,15 +10,27 @@ import {
   type CatalogEntry,
   type InstalledEntry,
   type Plan,
+  type PlanStep,
   type World,
 } from "./shared/resolve.ts";
 import { isNewer } from "./shared/semver.ts";
+import {
+  APP_CATALOG_NAME,
+  chooseOffer,
+  compatibleRelease,
+  incompatibleReason,
+  type AppCatalogInfo,
+  type Offer,
+  type Owner,
+} from "./shared/app-catalog.ts";
 
 // ---- Data from the backend -------------------------------------------------
 
 interface CatalogPlugin extends RegistryPlugin {
   registry: string;
   official: boolean;
+  /** Its listing in the LearnHarness catalog (Settings → Community plugins → Browse). */
+  appCatalog?: AppCatalogInfo;
 }
 interface CatalogTheme extends RegistryTheme {
   registry: string;
@@ -56,6 +68,16 @@ interface Settings {
   extraRegistries: { url: string; publicKey?: string }[];
   autoRefresh: boolean;
   trustAcknowledged: boolean;
+  /** Plugins to turn back on after the next restart (see backend.ts). */
+  reenable: string[];
+}
+interface AppCatalogStatus {
+  url: string;
+  fetchedAt?: string;
+  error?: string;
+  plugins: number;
+  skipped: string[];
+  clashes: string[];
 }
 interface Overview {
   selfId: string;
@@ -64,6 +86,7 @@ interface Overview {
   pluginsDirectory: string;
   settings: Settings;
   registries: RegistryStatus[];
+  appCatalog: AppCatalogStatus;
   plugins: CatalogPlugin[];
   themes: CatalogTheme[];
   disk: DiskPlugin[];
@@ -125,6 +148,8 @@ class Model {
   hostPlugins: HostPlugin[] = [];
   hostThemes: HostTheme[] = [];
   activeTheme = "default";
+  /** This LearnHarness has its own catalog installer (0.8.0+). */
+  appInstaller = false;
   loadError: string | undefined;
   hostError: string | undefined;
   readonly restartNeeded = new Set<string>();
@@ -152,12 +177,13 @@ class Model {
 
   async loadHost() {
     try {
-      const [plugins, themes, active] = await Promise.all([host.plugins(), host.themes(), host.activeTheme()]);
+      const [{ plugins, catalog }, themes, active] = await Promise.all([host.plugins(), host.themes(), host.activeTheme()]);
       this.hostPlugins = plugins;
+      this.appInstaller = catalog;
       this.hostThemes = themes;
       this.activeTheme = active;
       this.hostError = undefined;
-      for (const p of plugins) if (p.error?.startsWith("Restart required")) this.restartNeeded.add(p.id);
+      for (const p of plugins) if (p.restartRequired || p.error?.startsWith("Restart required")) this.restartNeeded.add(p.id);
     } catch (error) {
       this.hostError = errorText(error);
     }
@@ -174,18 +200,45 @@ class Model {
     return new Map(this.hostPlugins.map((p) => [p.id, p]));
   }
 
+  /** Who looks after an installed plugin; decides how it may be updated and removed. */
+  owner(id: string): Owner {
+    const h = this.hostById().get(id);
+    if (!h) return "none";
+    if (h.origin === "core") return "core";
+    if (this.diskById().get(id)?.mode === "developer") return "developer";
+    return h.repository ? "app-catalog" : "manager";
+  }
+
+  /** The version to install or update to, and how (see chooseOffer). */
+  offer(id: string): Offer | undefined {
+    const p = this.catalogById().get(id);
+    if (!p) return undefined;
+    const owner = this.owner(id);
+    // Updating through the app means switching the plugin off first; the manager cannot do that to itself.
+    if (owner === "app-catalog" && id === this.overview?.selfId) return undefined;
+    const app = p.appCatalog ? compatibleRelease(p.appCatalog, appVersion()) : undefined;
+    return chooseOffer({
+      owner,
+      ...(p.package && p.version ? { registry: { version: p.version, ...(p.minAppVersion ? { minAppVersion: p.minAppVersion } : {}) } } : {}),
+      ...(app ? { app } : {}),
+      appInstaller: this.appInstaller,
+    });
+  }
+
   world(): World {
     const catalog = new Map<string, CatalogEntry>();
     const registry = this.catalogById();
-    for (const p of registry.values())
+    for (const p of registry.values()) {
+      const offer = this.offer(p.id);
       catalog.set(p.id, {
         id: p.id,
         name: p.name,
-        installable: !!p.package,
-        ...(p.version ? { version: p.version } : {}),
-        ...(p.minAppVersion ? { minAppVersion: p.minAppVersion } : {}),
+        installable: !!offer,
+        ...(offer ? { version: offer.version } : {}),
+        ...(offer?.minAppVersion ? { minAppVersion: offer.minAppVersion } : {}),
         ...mergeRelations(p),
       });
+    }
     const disk = this.diskById();
     const installed = new Map<string, InstalledEntry>();
     for (const h of this.hostPlugins) {
@@ -207,15 +260,15 @@ class Model {
     return { catalog, installed, ...(v ? { appVersion: v } : {}) };
   }
 
-  updates(): { plugin: CatalogPlugin; from: string }[] {
+  updates(): { plugin: CatalogPlugin; from: string; to: string }[] {
     const disk = this.diskById();
-    const out: { plugin: CatalogPlugin; from: string }[] = [];
+    const out: { plugin: CatalogPlugin; from: string; to: string }[] = [];
     for (const h of this.hostPlugins) {
       if (h.origin !== "community") continue;
       const p = this.catalogById().get(h.id);
+      const offer = this.offer(h.id);
       const version = disk.get(h.id)?.version ?? h.manifest?.version;
-      if (p?.package && p.version && version && isNewer(p.version, version) && disk.get(h.id)?.mode !== "developer")
-        out.push({ plugin: p, from: version });
+      if (p && offer && version && isNewer(offer.version, version)) out.push({ plugin: p, from: version, to: offer.version });
     }
     return out;
   }
@@ -315,7 +368,15 @@ export function activate(ctx: PluginFrontendContext) {
     }
     const needsTrust =
       !model.overview?.settings.trustAcknowledged && plan.steps.some((s) => s.action === "install" || s.action === "update");
-    if (!plan.conflicts.length && !needsTrust) return [];
+    // Plugins that failed the registry's own load test always get a confirmation.
+    const catalog = model.catalogById();
+    const failing = plan.steps
+      .filter((step) => step.action === "install" || step.action === "update")
+      .flatMap((step) => {
+        const h = testedPackage(catalog.get(step.id), model.offer(step.id))?.health;
+        return h?.status === "error" ? [`${step.name}: ${h.detail ?? "it did not start"} (tested on LearnHarness ${h.app})`] : [];
+      });
+    if (!plan.conflicts.length && !needsTrust && !failing.length) return [];
     const body: (Node | string)[] = [];
     const extra = plan.steps.filter((s) => s.id !== plan.target);
     if (extra.length)
@@ -332,6 +393,11 @@ export function activate(ctx: PluginFrontendContext) {
           ),
         ),
       );
+    }
+    if (failing.length) {
+      body.push(el("p", { className: "pm-warn", text: "Failed the automatic load test:" }));
+      body.push(list(failing));
+      body.push("It may still work on your LearnHarness version, but expect problems.");
     }
     if (needsTrust) body.push(trustNotice());
     // Only already-enabled plugins can be switched off; a conflict inside the plan itself can only be accepted.
@@ -363,42 +429,115 @@ export function activate(ctx: PluginFrontendContext) {
     return answer === "swap" ? disable : [];
   };
 
-  const runPlan = async (plan: Plan, disable: string[]) => {
+  /** Remember plugins to turn on after the next restart (merged with what is already remembered). */
+  const turnOnAfterRestart = async (ids: string[]) => {
+    if (!ids.length) return;
+    const current = (await ctx.call<Settings>("settings")).reenable ?? [];
+    const next = await ctx.call<Settings>("settings", { reenable: [...current.filter((id) => !ids.includes(id)), ...ids] });
+    if (model.overview) model.overview.settings = next;
+  };
+
+  /**
+   * Put one plan step's package on disk. Plugins the app owns, and new installs
+   * of plugins in its catalog, go through the app's catalog installer; the rest
+   * through the manager's own. `afterRestart` collects what to turn back on.
+   */
+  const download = async (step: PlanStep, world: World, afterRestart: string[], keepOff: ReadonlySet<string>) => {
+    const offer = model.offer(step.id);
+    if (offer?.route === "app-catalog") {
+      const turnedOff: string[] = [];
+      try {
+        if (step.action === "update") {
+          // The app only updates a plugin that is off, and enables the new version only
+          // after a restart. Switch it off with what needs it; they come back on after the restart.
+          for (const d of planDisable(world, step.id)) {
+            if (keepOff.has(d.id)) continue; // switched off on purpose (a conflict), stays off
+            await host.setEnabled(d.id, false);
+            turnedOff.push(d.id);
+          }
+          if (world.installed.get(step.id)?.enabled) {
+            await host.setEnabled(step.id, false);
+            turnedOff.push(step.id);
+          }
+        }
+        const result = await host.catalogInstall(step.id, step.action === "update" ? "Update" : "Install");
+        if ("restartRequired" in result) {
+          // The install itself succeeded; a failure here only means the old data stays in Sources → Kept data.
+          if (step.action === "install") await ctx.call("restore-kept", { id: step.id }).catch(() => {});
+          if (result.restartRequired) model.restartNeeded.add(step.id);
+          afterRestart.push(...turnedOff.reverse());
+          return;
+        }
+        if (step.action === "update")
+          throw new Error(
+            `LearnHarness's catalog cannot update ${step.name} right now. Refresh the list, or update it in Settings → Community plugins.`,
+          );
+        // The app will not install it here (for example a folder is in the way):
+        // install the catalog's release zip with the manager instead.
+      } catch (error) {
+        for (const id of turnedOff.reverse()) await host.setEnabled(id, true).catch(() => {});
+        throw error;
+      }
+    }
+    const fromApp = offer?.route === "app-catalog" || offer?.route === "app-catalog-direct";
+    const result = await ctx.call<InstalledResult>(
+      "install",
+      fromApp ? { id: step.id, source: "app-catalog", version: offer!.version } : { id: step.id },
+    );
+    if (result.replaced && world.installed.get(step.id)?.enabled) model.restartNeeded.add(step.id);
+  };
+
+  /** Run a plan. Returns the plugins that will only be turned on after a restart. */
+  const runPlan = async (plan: Plan, disable: string[]): Promise<string[]> => {
     const world = model.world();
     for (const id of disable) {
       setStatus({ kind: "info", text: `Disabling ${world.installed.get(id)?.name ?? id}…` });
       await host.setEnabled(id, false);
     }
     const downloads = plan.steps.filter((s) => s.action === "install" || s.action === "update");
+    const afterRestart: string[] = [];
     let n = 0;
-    for (const step of downloads) {
-      n++;
-      setStatus({
-        kind: "info",
-        text: `${step.action === "update" ? "Updating" : "Installing"} ${step.name}${downloads.length > 1 ? ` (${n} of ${downloads.length})` : ""}…`,
-      });
-      const result = await ctx.call<InstalledResult>("install", { id: step.id });
-      if (result.replaced && world.installed.get(step.id)?.enabled) model.restartNeeded.add(step.id);
-    }
-    let plugins = downloads.length ? await host.refresh() : model.hostPlugins;
-    for (const step of plan.steps) {
-      const now = plugins.find((p) => p.id === step.id);
-      if (now && !now.enabled) {
+    try {
+      for (const step of downloads) {
+        n++;
+        setStatus({
+          kind: "info",
+          text: `${step.action === "update" ? "Updating" : "Installing"} ${step.name}${downloads.length > 1 ? ` (${n} of ${downloads.length})` : ""}…`,
+        });
+        await download(step, world, afterRestart, new Set(disable));
+      }
+      let plugins = downloads.length ? await host.refresh() : model.hostPlugins;
+      // Once one plugin of the plan waits for a restart, turn the rest on after the restart
+      // too, so nothing runs while something it needs is off.
+      for (const step of plan.steps) {
+        const now = plugins.find((p) => p.id === step.id);
+        if (!now || now.enabled) continue;
+        if (now.restartRequired || afterRestart.length) {
+          if (!afterRestart.includes(step.id)) afterRestart.push(step.id);
+          continue;
+        }
         setStatus({ kind: "info", text: `Enabling ${step.name}…` });
         plugins = await host.setEnabled(step.id, true);
       }
+      const failed = plan.steps
+        .map((s) => plugins.find((p) => p.id === s.id))
+        .filter((p): p is HostPlugin => !!p && p.status === "error" && !p.restartRequired && !p.error?.startsWith("Restart required"));
+      if (failed.length) throw new Error(failed.map((p) => `${p.manifest?.name ?? p.id}: ${p.error}`).join(" · "));
+    } finally {
+      await turnOnAfterRestart(afterRestart);
     }
-    const failed = plan.steps
-      .map((s) => plugins.find((p) => p.id === s.id))
-      .filter((p): p is HostPlugin => !!p && p.status === "error" && !p.error?.startsWith("Restart required"));
-    if (failed.length) throw new Error(failed.map((p) => `${p.manifest?.name ?? p.id}: ${p.error}`).join(" · "));
+    return afterRestart;
   };
 
-  const finishedText = (plan: Plan, verbPast: string) => {
+  const nameOf = (id: string) => model.world().installed.get(id)?.name ?? model.catalogById().get(id)?.name ?? id;
+
+  const finishedText = (plan: Plan, verbPast: string, afterRestart: string[] = []) => {
     const target = plan.steps.find((s) => s.id === plan.target);
     const extra = plan.steps.filter((s) => s.id !== plan.target).map((s) => s.name);
     let text = `${target?.name ?? plan.target} ${verbPast}${extra.length ? `, together with ${extra.join(", ")}` : ""}.`;
-    if (plan.steps.some((s) => model.restartNeeded.has(s.id))) text += " Restart LearnHarness to load the new version.";
+    if (afterRestart.length)
+      text = `${target?.name ?? plan.target} ${target?.action === "update" ? "was updated" : "was installed"}${extra.length ? `, together with ${extra.join(", ")}` : ""}. Restart LearnHarness to finish: the Plugin Manager turns ${afterRestart.map(nameOf).join(", ")} on after the restart.`;
+    else if (plan.steps.some((s) => model.restartNeeded.has(s.id))) text += " Restart LearnHarness to load the new version.";
     const world = model.world();
     const suggestions = plan.suggestions
       .filter((s) => s.installable && !planInstall(world, s.id).conflicts.length)
@@ -417,8 +556,8 @@ export function activate(ctx: PluginFrontendContext) {
       const isUpdate = plan.steps.find((s) => s.id === id)?.action === "update";
       const disable = await confirmPlan(plan, isUpdate ? "Update" : "Install");
       if (!disable) return setStatus(undefined);
-      await runPlan(plan, disable);
-      setStatus({ kind: "success", text: finishedText(plan, isUpdate ? "was updated" : "is installed and enabled") });
+      const afterRestart = await runPlan(plan, disable);
+      setStatus({ kind: "success", text: finishedText(plan, isUpdate ? "was updated" : "is installed and enabled", afterRestart) });
     });
 
   const enable = (id: string) =>
@@ -426,8 +565,8 @@ export function activate(ctx: PluginFrontendContext) {
       const plan = planEnable(model.world(), id);
       const disable = await confirmPlan(plan, "Enable");
       if (!disable) return setStatus(undefined);
-      await runPlan(plan, disable);
-      setStatus({ kind: "success", text: finishedText(plan, "is enabled") });
+      const afterRestart = await runPlan(plan, disable);
+      setStatus({ kind: "success", text: finishedText(plan, "is enabled", afterRestart) });
     });
 
   const disable = (id: string) =>
@@ -457,6 +596,7 @@ export function activate(ctx: PluginFrontendContext) {
       const name = world.installed.get(id)?.name ?? id;
       const dependents = planDisable(world, id);
       const disk = model.diskById().get(id);
+      const viaApp = model.owner(id) === "app-catalog";
       const body: (Node | string)[] = [];
       if (dependents.length) body.push(`These plugins need ${name} and will be disabled:`, list(dependents.map((d) => d.name)));
       body.push(
@@ -474,7 +614,19 @@ export function activate(ctx: PluginFrontendContext) {
       for (const d of dependents) await host.setEnabled(d.id, false);
       if (world.installed.get(id)?.enabled) await host.setEnabled(id, false);
       setStatus({ kind: "info", text: `Removing ${name}…` });
-      const result = await ctx.call<{ keptData: boolean }>("uninstall", { id, deleteData: answer === "delete" });
+      let result: { keptData: boolean } | undefined;
+      const installed = model.hostById().get(id);
+      if (viaApp && installed) {
+        // Through the app, which keeps the data in place and needs no restart.
+        try {
+          await host.catalogUninstall(installed);
+          if (answer === "delete") await ctx.call("forget-data", { id });
+          result = { keptData: answer !== "delete" && !!disk?.hasData };
+        } catch {
+          /* the app refused (for example the build was changed on disk): remove it the manager's way */
+        }
+      }
+      result ??= await ctx.call<{ keptData: boolean }>("uninstall", { id, deleteData: answer === "delete" });
       await host.refresh();
       model.restartNeeded.delete(id);
       setStatus({
@@ -485,6 +637,7 @@ export function activate(ctx: PluginFrontendContext) {
 
   const rollBack = (id: string) =>
     guard("Restoring the previous version…", async () => {
+      if (model.owner(id) === "app-catalog") throw new Error("Plugins installed through the LearnHarness catalog cannot be rolled back.");
       const disk = model.diskById().get(id);
       const name = model.world().installed.get(id)?.name ?? id;
       const answer = await choose(
@@ -505,17 +658,21 @@ export function activate(ctx: PluginFrontendContext) {
   const updateAll = () =>
     guard("Checking updates…", async () => {
       const updates = model.updates();
+      const afterRestart: string[] = [];
       for (const { plugin } of updates) {
         const plan = planInstall(model.world(), plugin.id);
         if (plan.problems.length || plan.conflicts.length) {
           setStatus({ kind: "error", text: `${plugin.name} needs attention; update it on its own.` });
           return;
         }
-        await runPlan(plan, []);
+        afterRestart.push(...(await runPlan(plan, [])));
+        await model.loadHost();
       }
       setStatus({
         kind: "success",
-        text: `${updates.length} plugin${updates.length === 1 ? "" : "s"} updated. Restart LearnHarness to load the new versions.`,
+        text: `${updates.length} plugin${updates.length === 1 ? "" : "s"} updated. Restart LearnHarness to load the new versions${
+          afterRestart.length ? `; the Plugin Manager turns ${[...new Set(afterRestart)].map(nameOf).join(", ")} back on after the restart` : ""
+        }.`,
       });
     });
 
@@ -556,6 +713,37 @@ export function activate(ctx: PluginFrontendContext) {
     setTimeout(() => window.location.reload(), 900);
   };
 
+  /**
+   * Turn plugins back on that the app's catalog needed off for an update. Runs
+   * when LearnHarness starts (the manager's frontend loads with the window), so
+   * they come back without opening the Plugin Manager. A plugin still waiting
+   * for a restart stays on the list; one that is gone or already on is dropped.
+   */
+  const turnOnAfterStart = async () => {
+    const pending = (await ctx.call<Settings>("settings")).reenable ?? [];
+    if (!pending.length) return;
+    const { plugins } = await host.plugins();
+    const left: string[] = [];
+    const turnedOn: string[] = [];
+    for (const id of pending) {
+      const p = plugins.find((x) => x.id === id);
+      if (!p || p.enabled) continue;
+      if (p.restartRequired) {
+        left.push(id);
+        continue;
+      }
+      try {
+        await host.setEnabled(id, true);
+        turnedOn.push(p.manifest?.name ?? id);
+      } catch {
+        /* stays off; the Installed tab shows why */
+      }
+    }
+    await ctx.call("settings", { reenable: left });
+    if (turnedOn.length) setStatus({ kind: "success", text: `Turned ${turnedOn.join(", ")} back on after the update.` });
+  };
+  void turnOnAfterStart().catch(() => {});
+
   // ---- registration ----
   ctx.registerView({
     id: "plugins",
@@ -586,7 +774,7 @@ export function activate(ctx: PluginFrontendContext) {
       ];
       const rows = ctx.ui.mountSettingsRows(
         wrap,
-        { rows: rowsFor(model.overview?.settings ?? { autoRefresh: true, extraRegistries: [], trustAcknowledged: false }) },
+        { rows: rowsFor(model.overview?.settings ?? { autoRefresh: true, extraRegistries: [], trustAcknowledged: false, reenable: [] }) },
         { signal },
       );
       void ctx.call<Settings>("settings").then((s) => !signal.aborted && rows.update({ rows: rowsFor(s) }));
@@ -707,9 +895,17 @@ export function activate(ctx: PluginFrontendContext) {
           notes.push(
             el("div", {
               className: "pm-msg pm-msg-error",
-              text: `${r.official ? "The official registry" : r.url} could not be updated: ${r.error}${r.fetchedAt ? ` (showing the copy from ${ago(r.fetchedAt)})` : ""}`,
+              text: `${r.official ? "The Plugin Manager registry" : r.url} could not be updated: ${r.error}${r.fetchedAt ? ` (showing the copy from ${ago(r.fetchedAt)})` : ""}`,
             }),
           );
+      const app = o?.appCatalog;
+      if (app?.error)
+        notes.push(
+          el("div", {
+            className: "pm-msg pm-msg-error",
+            text: `The ${APP_CATALOG_NAME} could not be updated: ${app.error}${app.fetchedAt ? ` (showing the copy from ${ago(app.fetchedAt)})` : ""}`,
+          }),
+        );
       if (model.restartNeeded.size) {
         const names = [...model.restartNeeded].map((id) => model.world().installed.get(id)?.name ?? id);
         notes.push(
@@ -759,6 +955,8 @@ export function activate(ctx: PluginFrontendContext) {
     function pluginCard(p: CatalogPlugin | undefined, h: HostPlugin | undefined): HTMLElement {
       const id = p?.id ?? h!.id;
       const disk = model.diskById().get(id);
+      const owner = model.owner(id);
+      const offer = model.offer(id);
       const installedVersion = h ? (disk?.version ?? h.manifest?.version) : undefined;
       const name = h?.manifest?.name ?? p?.name ?? id;
       const card = el("article", { className: "pm-card" });
@@ -766,7 +964,7 @@ export function activate(ctx: PluginFrontendContext) {
       const meta = el("div", { className: "pm-card-meta" });
       const author = p?.author ?? h?.manifest?.author;
       if (author) meta.append(el("span", { text: `by ${author}` }));
-      const shownVersion = installedVersion ?? p?.version;
+      const shownVersion = installedVersion ?? offer?.version ?? p?.version;
       if (shownVersion) meta.append(el("span", { text: `v${shownVersion}` }));
       if (p?.downloads !== undefined)
         meta.append(
@@ -785,8 +983,20 @@ export function activate(ctx: PluginFrontendContext) {
       if (p?.note) card.append(el("p", { className: "pm-note", text: p.note }));
       const relations = relationsLine({ id, ...mergeRelations(disk?.relations, p, CORE_RELATIONS[id]) });
       if (relations) card.append(relations);
-      if (h?.status === "error" && h.error) card.append(el("p", { className: "pm-error", text: h.error }));
-      if (!p && h?.origin === "community") {
+      const health = healthLine(testedPackage(p, offer));
+      if (health) card.append(health);
+      if (h?.status === "error" && h.error && !h.restartRequired) card.append(el("p", { className: "pm-error", text: h.error }));
+      if (owner === "app-catalog")
+        card.append(
+          el("p", {
+            className: "pm-note",
+            text:
+              id === model.overview?.selfId
+                ? `Installed through the ${APP_CATALOG_NAME}. Update it in Settings → Community plugins.`
+                : `Installed through the ${APP_CATALOG_NAME} (github.com/${h!.repository}). Updates and removal go through LearnHarness, so Settings → Community plugins can manage it too.`,
+          }),
+        );
+      else if (!p && h?.origin === "community") {
         const gh = model.overview?.github.find((g) => g.id === id);
         card.append(
           el("p", {
@@ -801,30 +1011,37 @@ export function activate(ctx: PluginFrontendContext) {
       queueMicrotask(() => {
         if (renderScope?.signal.aborted) return;
         if (p?.beta) badge(badges, "beta", "var(--warning, #d29922)");
+        if (p?.appCatalog) badge(badges, APP_CATALOG_NAME);
         if (h?.origin === "core") badge(badges, "Core");
         if (h) badge(badges, h.enabled ? "Enabled" : "Disabled", h.enabled ? "var(--success, #3fb950)" : undefined);
         if (disk?.mode === "developer") badge(badges, "source checkout");
         if (model.restartNeeded.has(id)) badge(badges, "restart needed", "var(--warning, #d29922)");
-        const updatable = !!(p?.version && installedVersion && isNewer(p.version, installedVersion) && disk?.mode !== "developer");
-        if (updatable) badge(badges, `update ${p!.version}`, "var(--accent, #4493f8)");
+        const updatable = !!(offer && installedVersion && isNewer(offer.version, installedVersion));
+        if (updatable) badge(badges, `update ${offer!.version}`, "var(--accent, #4493f8)");
         if (h?.origin === "core") {
           return; // managed in Settings → Core plugins
         }
         if (!h) {
-          if (p?.package) {
+          if (offer) {
             const plan = planInstall(model.world(), id);
             const extra = plan.steps.filter((s) => s.id !== id && s.action === "install").length;
-            button(actions, extra ? `Install (+${extra} required)` : "Install", () => install(id), "default", !model.overview?.layoutOk);
+            // The app's installer does not need the manager's own folder layout.
+            const blocked = !model.overview?.layoutOk && plan.steps.some((s) => s.action !== "enable" && model.offer(s.id)?.route !== "app-catalog");
+            button(actions, extra ? `Install (+${extra} required)` : "Install", () => install(id), "default", blocked);
           } else {
-            actions.append(el("span", { className: "pm-note", text: p?.unavailable ?? "Not installable." }));
+            actions.append(
+              el("span", { className: "pm-note", text: p?.unavailable ?? (p?.appCatalog ? incompatibleReason(p.appCatalog) : "Not installable.") }),
+            );
           }
           return;
         }
-        if (updatable) button(actions, `Update to ${p!.version}`, () => install(id), "default");
+        if (updatable) button(actions, `Update to ${offer!.version}`, () => install(id), "default");
         if (h.enabled) button(actions, "Disable", () => disable(id));
         else button(actions, "Enable", () => enable(id), updatable ? "outline" : "default");
         if (disk?.mode === "managed") {
-          if (disk.hasPrevious) button(actions, `Roll back to ${disk.previousVersion ?? "previous"}`, () => rollBack(id), "ghost");
+          // The app keeps no previous version, and swapping its files back would take the plugin from it.
+          if (disk.hasPrevious && owner !== "app-catalog")
+            button(actions, `Roll back to ${disk.previousVersion ?? "previous"}`, () => rollBack(id), "ghost");
           if (id !== model.overview?.selfId) button(actions, "Uninstall", () => uninstall(id), "ghost");
         }
       });
@@ -843,7 +1060,7 @@ export function activate(ctx: PluginFrontendContext) {
         .filter((p) => matches(p.name, p.id, p.description, p.author, ...(p.tags ?? [])))
         .sort(
           (a, b) =>
-            Number(!a.package) - Number(!b.package) ||
+            Number(!model.offer(a.id)) - Number(!model.offer(b.id)) ||
             (sort === "popular" ? (b.downloads ?? 0) - (a.downloads ?? 0) : 0) ||
             a.name.localeCompare(b.name),
         );
@@ -867,7 +1084,7 @@ export function activate(ctx: PluginFrontendContext) {
           { className: "pm-row pm-summary-row" },
           el("p", {
             className: "pm-summary",
-            text: `${o.plugins.length} plugins and ${o.themes.length} themes${official?.generatedAt ? ` · list built ${ago(official.generatedAt)}` : ""} · checked ${ago(official?.fetchedAt)}`,
+            text: `${o.plugins.length} plugins (${o.plugins.filter((p) => p.appCatalog).length} in the ${APP_CATALOG_NAME}) and ${o.themes.length} themes${official?.generatedAt ? ` · list built ${ago(official.generatedAt)}` : ""} · checked ${ago(official?.fetchedAt)}`,
           }),
           el("label", { className: "pm-summary" }, "Sort: ", sortSelect),
         ),
@@ -995,7 +1212,7 @@ export function activate(ctx: PluginFrontendContext) {
         const row = el(
           "div",
           { className: "pm-source" },
-          el("div", {}, el("strong", { text: r.official ? `${r.name} (official)` : r.name })),
+          el("div", {}, el("strong", { text: r.name })),
           el("div", { className: "pm-card-meta" },
             el("span", { text: r.url }),
             el("span", { text: r.signed ? "signature verified" : "unsigned" }),
@@ -1015,6 +1232,33 @@ export function activate(ctx: PluginFrontendContext) {
                 setStatus({ kind: "success", text: "Registry removed." });
               }), "ghost"),
           );
+      }
+      const app = o?.appCatalog;
+      if (app) {
+        regs.append(
+          el(
+            "div",
+            { className: "pm-source" },
+            el("div", {}, el("strong", { text: APP_CATALOG_NAME })),
+            el(
+              "div",
+              { className: "pm-card-meta" },
+              el("span", { text: app.url }),
+              el("span", { text: "not signed; each release pinned by sha256" }),
+              el("span", { text: `${app.plugins} plugins` }),
+              el("span", { text: `checked ${ago(app.fetchedAt)}` }),
+            ),
+            el("p", {
+              className: "pm-summary",
+              text: model.appInstaller
+                ? "The list LearnHarness shows in Settings → Community plugins → Browse. Plugins from it are installed through LearnHarness itself, so they can be updated and removed there too."
+                : "The list LearnHarness 0.8.0 and newer shows in Settings → Community plugins → Browse. Your LearnHarness is older, so the Plugin Manager installs these itself.",
+            }),
+            app.error ? el("p", { className: "pm-error", text: app.error }) : undefined,
+            app.skipped.length ? el("p", { className: "pm-note", text: `Skipped (invalid entries): ${app.skipped.join("; ")}` }) : undefined,
+            app.clashes.length ? el("p", { className: "pm-note", text: `Same id, different plugin (the registry's entry is used): ${app.clashes.join("; ")}` }) : undefined,
+          ),
+        );
       }
       body.append(regs);
 
@@ -1109,6 +1353,26 @@ export function activate(ctx: PluginFrontendContext) {
       renderScope?.abort();
     };
   }
+}
+
+/** The registry entry when the version offered is the registry's own package, whose load test the entry carries. */
+function testedPackage(p: CatalogPlugin | undefined, offer: Offer | undefined): CatalogPlugin | undefined {
+  return p && (!offer || offer.version === p.version) ? p : undefined;
+}
+
+/** What the registry's automatic load test found for this exact package. */
+function healthLine(p: CatalogPlugin | undefined): HTMLElement | undefined {
+  const h = p?.health;
+  if (!h) return undefined;
+  const text =
+    h.status === "ok"
+      ? `✓ Starts cleanly on LearnHarness ${h.app}`
+      : h.status === "warn"
+        ? `Starts on LearnHarness ${h.app}, but logged errors in our test`
+        : `✗ Did not start in our test on LearnHarness ${h.app}`;
+  const line = el("p", { className: `pm-health pm-health-${h.status}`, text });
+  line.title = `Automatic load test, ${new Date(h.checked).toLocaleDateString()}${h.detail ? `\n${h.detail}` : ""}`;
+  return line;
 }
 
 /** 950 → "950", 1234 → "1.2k", 25300 → "25k", 1200000 → "1.2M". */

@@ -11,6 +11,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fetchBytes, type FetchLike } from "./net.ts";
 import { parseRegistry, type Registry, type RegistryPlugin, type RegistryTheme } from "./shared/registry.ts";
+import type { AppCatalogInfo } from "./shared/app-catalog.ts";
 import { REGISTRY_PUBLIC_KEY, REGISTRY_URL } from "./registry-key.ts";
 
 const MAX_REGISTRY_BYTES = 8 * 1024 * 1024;
@@ -50,6 +51,8 @@ interface CacheEntry {
 export interface CatalogPlugin extends RegistryPlugin {
   registry: string;
   official: boolean;
+  /** Its listing in the LearnHarness catalog, when it has one (added by the backend). */
+  appCatalog?: AppCatalogInfo;
 }
 export interface CatalogTheme extends RegistryTheme {
   registry: string;

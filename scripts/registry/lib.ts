@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRegistry, type Registry, type RegistryPlugin, type Relations } from "../../src/shared/registry.ts";
+import { parseHealth, parseRegistry, type Health, type Registry, type RegistryPlugin, type Relations } from "../../src/shared/registry.ts";
 import { verifySignature } from "../../src/registries.ts";
 import { REGISTRY_PUBLIC_KEY, REGISTRY_URL } from "../../src/registry-key.ts";
 import { findPackageRoot, readZip } from "../../src/zip.ts";
@@ -136,4 +136,40 @@ export function pluginZips(assets: any[], pattern?: string): any[] {
   return assets.filter(
     (a) => /\.zip$/i.test(a.name) && !/source|src/i.test(a.name) && (!pattern || new RegExp(pattern).test(a.name)),
   );
+}
+
+/**
+ * Load-test results, published by the plugin-health workflow as health.json on
+ * the registry release: { schema: 1, results: { [id]: { sha256, app, status, checked, detail? } } }.
+ * A result applies only to the exact package (sha256) that was tested.
+ */
+export interface HealthFile {
+  schema: 1;
+  results: Record<string, Health & { sha256: string }>;
+}
+
+export function parseHealthFile(raw: unknown): HealthFile {
+  const results: HealthFile["results"] = {};
+  const obj = raw as { schema?: unknown; results?: Record<string, unknown> } | undefined;
+  if (!obj || obj.schema !== 1 || typeof obj.results !== "object" || !obj.results) throw new Error("invalid health.json");
+  for (const [id, value] of Object.entries(obj.results)) {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) continue;
+    const sha = (value as { sha256?: unknown })?.sha256;
+    if (typeof sha !== "string" || !/^[0-9a-f]{64}$/.test(sha)) continue;
+    try {
+      results[id] = { ...parseHealth(value, `health ${id}`), sha256: sha };
+    } catch {
+      /* drop a malformed result */
+    }
+  }
+  return { schema: 1, results };
+}
+
+export async function publishedHealth(releaseRepo: string, tag: string): Promise<HealthFile> {
+  try {
+    const bytes = await download(`https://github.com/${releaseRepo}/releases/download/${tag}/health.json`, 2 * 1024 * 1024);
+    return parseHealthFile(JSON.parse(new TextDecoder().decode(bytes)));
+  } catch {
+    return { schema: 1, results: {} };
+  }
 }

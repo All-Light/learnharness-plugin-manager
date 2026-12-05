@@ -34,6 +34,7 @@ import {
   keyOf,
   pluginZips,
   previousRegistry,
+  publishedHealth,
   readSources,
   sha256,
   writeJson,
@@ -75,11 +76,13 @@ const slug = (s: string) =>
     .slice(0, 64);
 
 function rowFor(rows: AwesomeRow[], s: SourcePlugin): AwesomeRow | undefined {
+  // "self" is this repository, so its list row is found even if the row is renamed.
+  const repo = s.repo === "self" ? selfRepo : s.repo;
   return rows.find(
     (r) =>
       r.section === "plugins" &&
       ((s.awesome && r.name.toLowerCase() === s.awesome.toLowerCase()) ||
-        (s.repo && r.repo?.toLowerCase() === s.repo.toLowerCase() && (r.path ?? "") === (s.path ?? ""))),
+        (repo && r.repo?.toLowerCase() === repo.toLowerCase() && (r.path ?? "") === (s.path ?? ""))),
   );
 }
 
@@ -283,6 +286,16 @@ async function main() {
   }
 
   await countDownloads(plugins, zipPattern);
+
+  // Load-test results, for exactly the packages that were tested.
+  const health = await publishedHealth(selfRepo, sources.releaseTag);
+  for (const p of plugins) {
+    const result = health.results[p.id];
+    if (result && p.package && result.sha256 === p.package.sha256) {
+      const { sha256: _tested, ...rest } = result;
+      p.health = rest;
+    } else delete p.health;
+  }
 
   // Themes: every JSON file in the awesome list's themes/ folder.
   const themes: RegistryTheme[] = [];

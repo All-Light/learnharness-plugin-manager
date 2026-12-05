@@ -1,6 +1,6 @@
 {
   "name": "learnharness-plugin-manager",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
@@ -25,6 +25,7 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@types/node": "^24.13.3",
     "esbuild": "^0.28.2",
+    "playwright-core": "^1.65.2",
     "tsx": "^4.23.12",
     "typebox": "^1.4.7",
     "typescript": "^5.9.3"

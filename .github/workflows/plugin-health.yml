@@ -1,0 +1,134 @@
+# Load test: does each registry plugin actually start in LearnHarness?
+#
+# plan    – compares the published registry with the published results and lists
+#           packages that changed (or a new LearnHarness release). Usually nothing.
+# test    – installs each listed plugin into a throwaway LearnHarness through the
+#           Plugin Manager and records ok / warn / error. Runs third-party plugin
+#           code: read-only token, no secrets, nothing stored in the checkout.
+# publish – validates the results (the test job's output is untrusted), uploads
+#           health.json to the registry release and asks the registry workflow to
+#           fold the results into the signed plugin list. Runs no plugin code.
+name: plugin-health
+
+on:
+  workflow_run:
+    workflows: [registry]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Retest every plugin, not only changed packages
+        type: boolean
+        default: false
+
+concurrency:
+  group: plugin-health
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      tag: ${{ steps.lh.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Latest LearnHarness release
+        id: lh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --repo amosblomqvist/learnharness --json tagName -q .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - id: plan
+        run: npx tsx scripts/registry/health-plan.ts "${{ steps.lh.outputs.version }}" registry-out/health-todo.json
+        env:
+          FORCE: ${{ inputs.force && '1' || '0' }}
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.count != '0'
+        with:
+          name: health-todo
+          path: registry-out/health-todo.json
+          retention-days: 3
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: actions/download-artifact@v4
+        with:
+          name: health-todo
+          path: registry-out/
+      - name: LearnHarness ${{ needs.plan.outputs.tag }}
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          git clone -q --depth 1 --branch "$TAG" https://github.com/amosblomqvist/learnharness "$RUNNER_TEMP/learnharness"
+          cd "$RUNNER_TEMP/learnharness"
+          npm ci --no-audit --no-fund
+          npm run plugins:setup
+      - name: Load-test plugins
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: npx tsx scripts/registry/health-check.ts "$RUNNER_TEMP/learnharness" registry-out/health-todo.json registry-out/health-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: health-results
+          path: registry-out/health-results.json
+          retention-days: 7
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: health-results
+          path: untrusted/
+      - id: merge
+        run: npx tsx scripts/registry/health-merge.ts untrusted/health-results.json registry-out/health.json
+      - name: Publish results and refresh the registry
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload registry registry-out/health.json --repo "$GITHUB_REPOSITORY" --clobber
+          gh workflow run registry.yml --repo "$GITHUB_REPOSITORY" --ref main

@@ -7,6 +7,7 @@
   "plugins": [
     {
       "id": "plugin-manager",
+      "awesome": "learnharness-plugin-manager",
       "from": "build",
       "repo": "self",
       "homepage": "https://github.com/All-Light/learnharness-plugin-manager",
