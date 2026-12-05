@@ -14,6 +14,19 @@ export interface HostPlugin {
   enabled: boolean;
   status: "disabled" | "active" | "error";
   error?: string;
+  /** Identifies the build on disk (LearnHarness 0.8.0+). */
+  revision?: string;
+  /** Set by LearnHarness 0.8.0+ when this build was installed through its catalog: owner/name on GitHub. */
+  repository?: string;
+  /** The app will not enable this build before a restart (LearnHarness 0.8.0+). */
+  restartRequired?: boolean;
+}
+/** One row of the app's own catalog view (GET /api/plugin-catalog, LearnHarness 0.8.0+). */
+interface CatalogOffer {
+  listing: { id: string; name: string; repository: string };
+  release: { version: string; sha256: string } | null;
+  action: "Install" | "Update" | null;
+  uninstallable: boolean;
 }
 export interface HostTheme {
   id: string;
@@ -35,8 +48,39 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const host = {
-  async plugins(): Promise<HostPlugin[]> {
-    return (await json<{ plugins: HostPlugin[] }>("/api/plugins")).plugins;
+  /** `catalog`: this LearnHarness has the community catalog (0.8.0+), so its installer can be used. */
+  async plugins(): Promise<{ plugins: HostPlugin[]; catalog: boolean }> {
+    const body = await json<{ plugins: HostPlugin[]; communityEnabled?: boolean }>("/api/plugins");
+    return { plugins: body.plugins, catalog: typeof body.communityEnabled === "boolean" };
+  },
+  /**
+   * Install or update a plugin with the app's own catalog installer, exactly as
+   * Settings → Community plugins → Browse does. The app downloads the release
+   * zip, checks it against the catalog and records that it owns the build.
+   * A new install is left off; an update needs a restart before it can be enabled.
+   * Returns undefined when the app does not offer this right now (`offered`
+   * says what it offers instead), so the caller can fall back.
+   */
+  async catalogInstall(
+    id: string,
+    action: "Install" | "Update",
+  ): Promise<{ restartRequired: boolean; version: string } | { offered: "Install" | "Update" | null }> {
+    const { offers } = await json<{ offers: CatalogOffer[] }>("/api/plugin-catalog");
+    const offer = offers.find((o) => o.listing.id === id);
+    if (!offer?.release || offer.action !== action) return { offered: offer?.release ? offer.action : null };
+    const result = await json<{ restartRequired: boolean }>(`/api/plugin-catalog/${encodeURIComponent(id)}`, {
+      method: "POST",
+      body: JSON.stringify({ action, sha256: offer.release.sha256 }),
+    });
+    return { restartRequired: result.restartRequired === true, version: offer.release.version };
+  },
+  /** Remove a catalog-installed build through the app (it keeps the plugin's data in place). */
+  async catalogUninstall(plugin: HostPlugin): Promise<void> {
+    if (!plugin.repository || !plugin.revision) throw new Error(`${plugin.id} was not installed through the LearnHarness catalog.`);
+    await json(`/api/plugin-catalog/${encodeURIComponent(plugin.id)}`, {
+      method: "DELETE",
+      body: JSON.stringify({ repository: plugin.repository, revision: plugin.revision }),
+    });
   },
   async refresh(): Promise<HostPlugin[]> {
     return (await json<{ plugins: HostPlugin[] }>("/api/plugins", { method: "POST", body: JSON.stringify({ action: "refresh" }) }))

@@ -143,6 +143,9 @@ async function pageErrors(): Promise<string[]> {
 
 async function main() {
   await startServer();
+  // LearnHarness 0.8.0+ starts in Restricted mode: community plugins are off until switched on.
+  if ((await api<{ communityEnabled?: boolean }>("/api/plugins")).communityEnabled === false)
+    await api("/api/plugins", { method: "PUT", body: JSON.stringify({ enabled: true }) });
   await setEnabled("plugin-manager", true);
   const overview = await call<{ plugins: RegistryPlugin[]; registries: { error?: string }[] }>("overview", { refresh: true });
   if (overview.registries[0]?.error) throw new Error(`Registry: ${overview.registries[0].error}`);

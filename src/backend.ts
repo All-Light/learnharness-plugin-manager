@@ -9,10 +9,12 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { PluginBackendContext } from "learnharness-plugin-api";
-import { Installer } from "./installer.ts";
-import { Registries, type RegistrySource } from "./registries.ts";
+import { Installer, RESERVED_IDS } from "./installer.ts";
+import { Registries, type CatalogPlugin, type RegistrySource } from "./registries.ts";
 import { GitHubInstalls } from "./github.ts";
+import { AppCatalog } from "./app-catalog.ts";
 import { PLUGIN_ID } from "./shared/registry.ts";
+import { APP_CATALOG_NAME, APP_CATALOG_ZIP_MAX_BYTES, mergeAppCatalog, releaseUrl } from "./shared/app-catalog.ts";
 
 export interface Settings {
   /** Extra registries the user added (the official one is always first). */
@@ -21,9 +23,18 @@ export interface Settings {
   autoRefresh: boolean;
   /** The one-time "plugins are trusted code" notice was acknowledged. */
   trustAcknowledged: boolean;
+  /**
+   * Plugins to turn back on after the next LearnHarness restart. The app's
+   * catalog only updates a plugin that is off, and enables the new version
+   * only after a restart; the manager remembers what was on before.
+   */
+  reenable: string[];
 }
 
-const DEFAULT_SETTINGS: Settings = { extraRegistries: [], autoRefresh: true, trustAcknowledged: false };
+const DEFAULT_SETTINGS: Settings = { extraRegistries: [], autoRefresh: true, trustAcknowledged: false, reenable: [] };
+
+const idList = (raw: unknown): string[] =>
+  Array.isArray(raw) ? [...new Set(raw.filter((id): id is string => typeof id === "string" && PLUGIN_ID.test(id)))].slice(0, 200) : [];
 const SETTINGS_FILE = "settings.json";
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -68,6 +79,13 @@ export function activate(ctx: PluginBackendContext) {
     ...(registryOverride?.startsWith("https://") ? { officialUrl: registryOverride } : {}),
   });
   const github = new GitHubInstalls({ dataDirectory: ctx.dataDirectory, installer });
+  // PLUGIN_MANAGER_APP_CATALOG_URL points the LearnHarness catalog elsewhere for testing.
+  const appCatalogOverride = process.env.PLUGIN_MANAGER_APP_CATALOG_URL;
+  const appCatalog = new AppCatalog({
+    dataDirectory: ctx.dataDirectory,
+    reservedIds: RESERVED_IDS,
+    ...(appCatalogOverride?.startsWith("https://") ? { url: appCatalogOverride } : {}),
+  });
   const layoutOk = path.basename(dist) === "dist" && path.basename(path.dirname(dist)) === ctx.manifest.id;
 
   let settingsCache: Settings | undefined;
@@ -87,6 +105,7 @@ export function activate(ctx: PluginBackendContext) {
           : [],
         autoRefresh: raw.autoRefresh !== false,
         trustAcknowledged: raw.trustAcknowledged === true,
+        reenable: idList(raw.reenable),
       };
     } catch {
       settingsCache = { ...DEFAULT_SETTINGS };
@@ -124,13 +143,24 @@ export function activate(ctx: PluginBackendContext) {
     const force = isObject(input) && input.refresh === true;
     const settings = await readSettings();
     const list = await sources();
-    if (force || settings.autoRefresh) await registries.refresh(list, { force, signal: ctx.signal });
-    const [catalog, disk, kept, githubSources] = await Promise.all([
+    if (force || settings.autoRefresh)
+      await Promise.all([registries.refresh(list, { force, signal: ctx.signal }), appCatalog.refresh({ force, signal: ctx.signal })]);
+    const [catalog, app, disk, kept, githubSources] = await Promise.all([
       registries.catalog(list),
+      appCatalog.listings(),
       installer.scan(),
       installer.keptData(),
       github.list(),
     ]);
+    const merged = mergeAppCatalog<CatalogPlugin>(catalog.plugins, app.listings, (listing) => ({
+      id: listing.id,
+      name: listing.name,
+      description: listing.description,
+      author: listing.author,
+      homepage: `https://github.com/${listing.repository}`,
+      registry: APP_CATALOG_NAME,
+      official: false,
+    }));
     return {
       selfId: ctx.manifest.id,
       selfVersion: ctx.manifest.version,
@@ -138,7 +168,8 @@ export function activate(ctx: PluginBackendContext) {
       pluginsDirectory,
       settings,
       registries: catalog.statuses,
-      plugins: catalog.plugins,
+      appCatalog: { ...app.status, clashes: merged.clashes },
+      plugins: merged.plugins,
       themes: catalog.themes,
       disk,
       kept,
@@ -152,6 +183,19 @@ export function activate(ctx: PluginBackendContext) {
     serial(async () => {
       if (!layoutOk) throw new Error("The Plugin Manager is not installed in a plugins folder, so it cannot install others.");
       const id = idOf(input);
+      if (isObject(input) && input.source === "app-catalog") {
+        // The app could not install it from its catalog (an older LearnHarness, or
+        // a folder in the way): install the catalog's release zip, pinned by its sha256.
+        const listing = await appCatalog.find(id);
+        const release = listing?.releases.find((r) => r.version === input.version);
+        if (!listing || !release) throw new Error(`${id} ${String(input.version)} is not in the LearnHarness catalog. Refresh the list and try again.`);
+        const result = await installer.installVerified(
+          { id, version: release.version, url: releaseUrl(listing.repository, release), sha256: release.sha256, maxBytes: APP_CATALOG_ZIP_MAX_BYTES, from: APP_CATALOG_NAME },
+          ctx.signal,
+        );
+        await github.forget(id);
+        return result;
+      }
       const entry = await registries.find(await sources(), id);
       if (!entry) throw new Error(`${id} is not in any registry. Refresh the list and try again.`);
       if (!entry.package || !entry.version) throw new Error(entry.unavailable ?? `${entry.name} has no downloadable package.`);
@@ -188,6 +232,8 @@ export function activate(ctx: PluginBackendContext) {
   );
 
   ctx.handle("rollback", (input) => serial(() => installer.rollBack(idOf(input))));
+  // After the app's catalog installed a plugin: bring back data kept from an earlier uninstall.
+  ctx.handle("restore-kept", (input) => serial(() => installer.restoreKept(idOf(input))));
   ctx.handle("forget-data", (input) => serial(() => installer.forgetData(idOf(input))));
 
   ctx.handle("settings", async (input) => {
@@ -196,6 +242,7 @@ export function activate(ctx: PluginBackendContext) {
     const next: Settings = { ...current };
     if (typeof input.autoRefresh === "boolean") next.autoRefresh = input.autoRefresh;
     if (typeof input.trustAcknowledged === "boolean") next.trustAcknowledged = input.trustAcknowledged;
+    if (Array.isArray(input.reenable)) next.reenable = idList(input.reenable);
     if (Array.isArray(input.extraRegistries)) {
       if (input.extraRegistries.length > 20) throw new Error("At most 20 extra registries.");
       const parsed = input.extraRegistries.map(parseSource);

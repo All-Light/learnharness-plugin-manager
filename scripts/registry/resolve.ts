@@ -76,11 +76,13 @@ const slug = (s: string) =>
     .slice(0, 64);
 
 function rowFor(rows: AwesomeRow[], s: SourcePlugin): AwesomeRow | undefined {
+  // "self" is this repository, so its list row is found even if the row is renamed.
+  const repo = s.repo === "self" ? selfRepo : s.repo;
   return rows.find(
     (r) =>
       r.section === "plugins" &&
       ((s.awesome && r.name.toLowerCase() === s.awesome.toLowerCase()) ||
-        (s.repo && r.repo?.toLowerCase() === s.repo.toLowerCase() && (r.path ?? "") === (s.path ?? ""))),
+        (repo && r.repo?.toLowerCase() === repo.toLowerCase() && (r.path ?? "") === (s.path ?? ""))),
   );
 }
 

@@ -3,8 +3,12 @@
 Find, install, update and remove LearnHarness community plugins and themes with one click.
 Install this one plugin by hand; it handles every other plugin from then on.
 
-- **Every plugin on [awesome-learnharness](https://github.com/tn-lorenz/awesome-learnharness)**
-  is listed, with search. New entries on that list appear automatically within a few hours.
+- **Every plugin on [awesome-learnharness](https://github.com/tn-lorenz/awesome-learnharness)
+  and in the LearnHarness catalog** (Settings → Community plugins → Browse) is listed, with
+  search. New entries on either list appear automatically within a few hours.
+- **Works with the LearnHarness catalog.** Plugins listed there are installed through
+  LearnHarness's own catalog installer, so Settings → Community plugins can update and
+  remove them as well. The Plugin Manager never overwrites a plugin LearnHarness installed.
 - **One-click install.** The plugin is downloaded, checked against the registry's checksum,
   put in the plugins folder, and enabled. No terminal, Node.js or unzipping needed.
 - **Dependencies.** If a plugin needs other plugins, they are installed or enabled first,
@@ -25,7 +29,9 @@ Install this one plugin by hand; it handles every other plugin from then on.
 ## Install (new users)
 
 1. Download **[plugin-manager.zip](https://github.com/All-Light/learnharness-plugin-manager/releases/download/registry/plugin-manager.zip)**.
-2. In LearnHarness open **Settings → Community plugins** and copy the plugins folder path.
+2. In LearnHarness open **Settings → Community plugins**. On LearnHarness 0.8.0 and newer,
+   turn off **Restricted mode** first; then use the folder button next to
+   **Installed plugins** (desktop app) to open the plugins folder.
    Extract the zip into that folder. You should end up with
    `<plugins folder>/plugin-manager/dist/manifest.json`.
 3. Back in **Settings → Community plugins**, click **Refresh** and turn **Plugin Manager** on.
@@ -69,6 +75,16 @@ authors' GitHub releases ──┘        builds source-only plugins       + bui
   card; installing a plugin that failed always asks first. The test says whether a
   plugin *works*, not whether it is *safe*: the job runs plugin code, so its output
   is validated before publishing and treated as advisory.
+- The **LearnHarness catalog** (`learnharness.ai/community-plugins.json`, LearnHarness 0.8.0+)
+  is read as one more source. A plugin LearnHarness installed from its catalog belongs to
+  LearnHarness: it records a hash of the plugin's `dist/` and only updates or removes a build
+  that still matches. So for those plugins the manager goes through LearnHarness's own
+  catalog installer: install, update (LearnHarness needs the plugin off for that and a
+  restart afterwards; the manager turns it and whatever needs it back on after the restart)
+  and uninstall (the data stays in the plugin folder and shows under Sources → Kept data).
+  A new install of a listed plugin also goes through LearnHarness, unless the registry has a
+  newer version. On LearnHarness before 0.8.0 the manager installs catalog plugins itself,
+  checked against the catalog's sha256.
 - `registry/sources.json` adds what the list can't say: relationships, notes and build
   settings. Entries on the awesome list that are not curated yet are added automatically.
   Each run writes a coverage report to the workflow summary, mapping every list entry
@@ -135,7 +151,10 @@ Test with a scratch profile, never your real one:
 
 To try the manager against a registry you serve yourself, start LearnHarness with
 `PLUGIN_MANAGER_REGISTRY_URL=https://…/registry.json`. The registry must still be
-signed with the key in `src/registry-key.ts`.
+signed with the key in `src/registry-key.ts`. `PLUGIN_MANAGER_APP_CATALOG_URL` does the
+same for the LearnHarness catalog feed (LearnHarness's own Browse keeps using the real one).
+LearnHarness 0.8.0+ starts in Restricted mode: turn community plugins on in
+Settings → Community plugins before enabling the manager in a scratch profile.
 
 Registry pipeline locally (`GITHUB_TOKEN` avoids rate limits):
 

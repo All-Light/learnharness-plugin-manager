@@ -77,13 +77,46 @@ export class Installer {
     this.keptDirectory = path.resolve(options.keptDirectory);
   }
 
-  /** IDs whose data was kept when they were uninstalled. */
+  /**
+   * IDs whose data was kept when they were uninstalled: by the manager (moved
+   * into its own data folder), or by LearnHarness's catalog, which leaves
+   * <plugins>/<id>/data in place without a dist/.
+   */
   async keptData(): Promise<string[]> {
+    const ids = new Set<string>();
     try {
-      return (await fs.readdir(this.keptDirectory)).filter((id) => PLUGIN_ID.test(id)).sort();
+      for (const id of await fs.readdir(this.keptDirectory)) if (PLUGIN_ID.test(id)) ids.add(id);
     } catch {
-      return [];
+      /* nothing kept by the manager */
     }
+    try {
+      for (const id of await fs.readdir(this.pluginsDirectory))
+        if (PLUGIN_ID.test(id) && id !== this.selfId && (await this.isDataOnly(path.join(this.pluginsDirectory, id)))) ids.add(id);
+    } catch {
+      /* no plugins folder */
+    }
+    return [...ids].sort();
+  }
+
+  /** A plugin folder that holds saved data but no build and no source checkout. */
+  private async isDataOnly(folder: string): Promise<boolean> {
+    const stat = await fs.lstat(folder).catch(() => undefined);
+    if (!stat?.isDirectory()) return false;
+    if (await exists(path.join(folder, "dist"))) return false;
+    for (const marker of DEVELOPER_MARKERS) if (await exists(path.join(folder, marker))) return false;
+    return exists(path.join(folder, "data"));
+  }
+
+  /**
+   * After LearnHarness's catalog installed a plugin into a new folder, put back
+   * the data the manager kept from an earlier uninstall.
+   */
+  async restoreKept(id: string): Promise<boolean> {
+    const folder = this.folder(id);
+    const kept = path.join(this.keptDirectory, id);
+    if (!(await exists(kept)) || !(await exists(path.join(folder, "dist"))) || (await exists(path.join(folder, "data")))) return false;
+    await fs.rename(kept, path.join(folder, "data"));
+    return true;
   }
 
   private folder(id: string): string {
@@ -155,17 +188,32 @@ export class Installer {
     entry: { id: string; version: string; package: PackageRef },
     signal?: AbortSignal,
   ): Promise<InstalledResult> {
+    return this.installVerified(
+      { id: entry.id, version: entry.version, url: entry.package.url, sha256: entry.package.sha256, size: entry.package.size, root: entry.package.root },
+      signal,
+    );
+  }
+
+  /**
+   * Download a zip pinned by sha256 and install it. `size` is checked exactly
+   * when known; otherwise the download is capped at `maxBytes`. `root`, when
+   * given, is the folder in the zip the manifest must be in.
+   */
+  async installVerified(
+    entry: { id: string; version: string; url: string; sha256: string; size?: number; maxBytes?: number; root?: string; from?: string },
+    signal?: AbortSignal,
+  ): Promise<InstalledResult> {
     await this.assertManaged(entry.id);
-    const bytes = await fetchBytes(entry.package.url, {
-      maxBytes: entry.package.size,
+    const bytes = await fetchBytes(entry.url, {
+      maxBytes: entry.size ?? entry.maxBytes ?? 100 * 1024 * 1024,
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       ...(signal ? { signal } : {}),
     });
-    if (bytes.byteLength !== entry.package.size || sha256(bytes) !== entry.package.sha256)
+    if ((entry.size !== undefined && bytes.byteLength !== entry.size) || sha256(bytes) !== entry.sha256)
       throw new Error(
-        `The download of ${entry.id} does not match the checksum in the registry. Nothing was installed.`,
+        `The download of ${entry.id} does not match the checksum in ${entry.from ?? "the registry"}. Nothing was installed.`,
       );
-    return this.installZip(bytes, { id: entry.id, version: entry.version, root: entry.package.root });
+    return this.installZip(bytes, { id: entry.id, version: entry.version, ...(entry.root !== undefined ? { root: entry.root } : {}) });
   }
 
   /**
@@ -304,9 +352,15 @@ export class Installer {
     return { keptData };
   }
 
-  /** Permanently delete data kept from an uninstalled plugin. */
+  /**
+   * Permanently delete data kept from an uninstalled plugin, including a
+   * folder LearnHarness's catalog left with only data/ in it.
+   */
   async forgetData(id: string): Promise<void> {
     if (!PLUGIN_ID.test(id)) throw new Error(`Invalid plugin id: ${id}`);
     await fs.rm(path.join(this.keptDirectory, id), { recursive: true, force: true });
+    if (RESERVED_IDS.has(id) || id === this.selfId) return;
+    const folder = path.join(this.pluginsDirectory, id);
+    if (await this.isDataOnly(folder)) await fs.rm(folder, { recursive: true, force: true });
   }
 }
