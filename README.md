@@ -22,6 +22,30 @@ Install this one plugin by hand; it handles every other plugin from then on.
   **Roll back**.
 - **Uninstall keeps your data.** A plugin's settings and records are set aside and come
   back if you install it again. You can also delete them for good.
+- **Profiles.** Save the plugins you use together as a profile ("Exam prep", "Language
+  practice") and switch with one click: the profile's plugins are turned on (and installed
+  if missing, with what they need), your other community plugins are turned off, and their
+  data stays. **Share** a profile as a few lines of readable JSON, with a copy button, to
+  paste into a chat:
+
+  ```json
+  {
+    "learnharnessProfile": 1,
+    "name": "Exam prep",
+    "learnharnessVersion": "0.8.0",
+    "plugins": {
+      "learning-path": "1.0.1",
+      "statistics": "0.1.1"
+    }
+  }
+  ```
+
+  Versions are minimums: switching installs missing plugins and updates older ones, and
+  leaves newer ones alone. Registries only offer each plugin's newest version, so an exact
+  older version cannot be installed. **Import** lists each plugin, what happens to it and
+  the version you will have, and warns where that or your LearnHarness is older than the
+  profile's, before anything changes. A profile only names plugins: they are installed from
+  your own registries and the LearnHarness catalog.
 - **Themes** from the awesome list: preview, add and apply.
 - **Your own plugins:** install any public GitHub repository's latest release
   (**Sources → Install from GitHub**), or add your own registry.
@@ -169,6 +193,14 @@ npx tsx scripts/registry/assemble.ts                                 # signs wit
 `src/registry-key.ts`. The same PEM is stored as the repository secret
 `REGISTRY_SIGNING_KEY`. Back it up: if the key is replaced, existing installs reject
 new registries until they update the plugin by hand.
+
+### Releasing
+
+Bump `version` in `manifest.json` and `package.json` and add a `## <version>` section to
+`CHANGELOG.md`. When that reaches `main`, the registry workflow builds the package, puts it
+in the registry (existing installs see the update) and creates the GitHub release
+`v<version>` with the package and that changelog section as its notes. The repository has
+the `learnharness-plugin` topic, so LearnHarness's catalog can find those releases.
 
 ## License
 
