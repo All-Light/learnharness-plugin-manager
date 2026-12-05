@@ -28,7 +28,7 @@
     "playwright-core": "^1.65.2",
     "tsx": "^4.23.12",
     "typebox": "^1.4.7",
-    "typescript": "^5.9.3"
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=22"
