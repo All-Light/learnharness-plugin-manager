@@ -39,10 +39,10 @@ jobs:
       count: ${{ steps.plan.outputs.count }}
       tag: ${{ steps.lh.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -59,7 +59,7 @@ jobs:
         run: npx tsx scripts/registry/health-plan.ts "${{ steps.lh.outputs.version }}" registry-out/health-todo.json
         env:
           FORCE: ${{ inputs.force && '1' || '0' }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: steps.plan.outputs.count != '0'
         with:
           name: health-todo
@@ -72,16 +72,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run build
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: health-todo
           path: registry-out/
@@ -98,7 +98,7 @@ jobs:
         env:
           CHROME_PATH: /usr/bin/google-chrome
         run: npx tsx scripts/registry/health-check.ts "$RUNNER_TEMP/learnharness" registry-out/health-todo.json registry-out/health-results.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: health-results
           path: registry-out/health-results.json
@@ -111,15 +111,15 @@ jobs:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: health-results
           path: untrusted/
