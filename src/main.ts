@@ -315,7 +315,15 @@ export function activate(ctx: PluginFrontendContext) {
     }
     const needsTrust =
       !model.overview?.settings.trustAcknowledged && plan.steps.some((s) => s.action === "install" || s.action === "update");
-    if (!plan.conflicts.length && !needsTrust) return [];
+    // Plugins that failed the registry's own load test always get a confirmation.
+    const catalog = model.catalogById();
+    const failing = plan.steps
+      .filter((step) => step.action === "install" || step.action === "update")
+      .flatMap((step) => {
+        const h = catalog.get(step.id)?.health;
+        return h?.status === "error" ? [`${step.name}: ${h.detail ?? "it did not start"} (tested on LearnHarness ${h.app})`] : [];
+      });
+    if (!plan.conflicts.length && !needsTrust && !failing.length) return [];
     const body: (Node | string)[] = [];
     const extra = plan.steps.filter((s) => s.id !== plan.target);
     if (extra.length)
@@ -332,6 +340,11 @@ export function activate(ctx: PluginFrontendContext) {
           ),
         ),
       );
+    }
+    if (failing.length) {
+      body.push(el("p", { className: "pm-warn", text: "Failed the automatic load test:" }));
+      body.push(list(failing));
+      body.push("It may still work on your LearnHarness version, but expect problems.");
     }
     if (needsTrust) body.push(trustNotice());
     // Only already-enabled plugins can be switched off; a conflict inside the plan itself can only be accepted.
@@ -785,6 +798,8 @@ export function activate(ctx: PluginFrontendContext) {
       if (p?.note) card.append(el("p", { className: "pm-note", text: p.note }));
       const relations = relationsLine({ id, ...mergeRelations(disk?.relations, p, CORE_RELATIONS[id]) });
       if (relations) card.append(relations);
+      const health = healthLine(p);
+      if (health) card.append(health);
       if (h?.status === "error" && h.error) card.append(el("p", { className: "pm-error", text: h.error }));
       if (!p && h?.origin === "community") {
         const gh = model.overview?.github.find((g) => g.id === id);
@@ -1109,6 +1124,21 @@ export function activate(ctx: PluginFrontendContext) {
       renderScope?.abort();
     };
   }
+}
+
+/** What the registry's automatic load test found for this exact package. */
+function healthLine(p: CatalogPlugin | undefined): HTMLElement | undefined {
+  const h = p?.health;
+  if (!h) return undefined;
+  const text =
+    h.status === "ok"
+      ? `✓ Starts cleanly on LearnHarness ${h.app}`
+      : h.status === "warn"
+        ? `Starts on LearnHarness ${h.app}, but logged errors in our test`
+        : `✗ Did not start in our test on LearnHarness ${h.app}`;
+  const line = el("p", { className: `pm-health pm-health-${h.status}`, text });
+  line.title = `Automatic load test, ${new Date(h.checked).toLocaleDateString()}${h.detail ? `\n${h.detail}` : ""}`;
+  return line;
 }
 
 /** 950 → "950", 1234 → "1.2k", 25300 → "25k", 1200000 → "1.2M". */

@@ -61,6 +61,14 @@ authors' GitHub releases ──┘        builds source-only plugins       + bui
   over all releases. For plugins installed from an author's release, that counts
   every download of the file, not only the Plugin Manager's. Nothing is reported
   from users' machines.
+- **Load test.** The `plugin-health` workflow installs each plugin into a throwaway
+  copy of the latest LearnHarness release, through the Plugin Manager, and records
+  whether it starts. Results: *ok*, *warn* (started, but the app logged errors) or
+  *error* (did not start). Only packages that changed, or a new LearnHarness release,
+  are retested. Results are tied to the exact package (SHA-256) and shown on each
+  card; installing a plugin that failed always asks first. The test says whether a
+  plugin *works*, not whether it is *safe*: the job runs plugin code, so its output
+  is validated before publishing and treated as advisory.
 - `registry/sources.json` adds what the list can't say: relationships, notes and build
   settings. Entries on the awesome list that are not curated yet are added automatically.
   Each run writes a coverage report to the workflow summary, mapping every list entry

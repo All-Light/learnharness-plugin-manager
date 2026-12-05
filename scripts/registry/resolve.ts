@@ -34,6 +34,7 @@ import {
   keyOf,
   pluginZips,
   previousRegistry,
+  publishedHealth,
   readSources,
   sha256,
   writeJson,
@@ -283,6 +284,16 @@ async function main() {
   }
 
   await countDownloads(plugins, zipPattern);
+
+  // Load-test results, for exactly the packages that were tested.
+  const health = await publishedHealth(selfRepo, sources.releaseTag);
+  for (const p of plugins) {
+    const result = health.results[p.id];
+    if (result && p.package && result.sha256 === p.package.sha256) {
+      const { sha256: _tested, ...rest } = result;
+      p.health = rest;
+    } else delete p.health;
+  }
 
   // Themes: every JSON file in the awesome list's themes/ folder.
   const themes: RegistryTheme[] = [];

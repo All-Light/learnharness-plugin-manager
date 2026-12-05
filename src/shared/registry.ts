@@ -83,6 +83,8 @@ export interface RegistryPlugin extends Relations {
   unavailable?: string;
   /** Downloads of this plugin's packages across all its releases (GitHub's counter). */
   downloads?: number;
+  /** Result of the automatic load test of exactly this package (scripts/registry/health-check.ts). */
+  health?: Health;
   source?: {
     kind: "release" | "build";
     repo: string;
@@ -90,6 +92,31 @@ export interface RegistryPlugin extends Relations {
     path?: string;
     /** Identity of the author's release file when it was checked, so unchanged files are not downloaded again. */
     asset?: { id: number; updatedAt: string };
+  };
+}
+
+export interface Health {
+  /** LearnHarness version the package was tested on. */
+  app: string;
+  /** ok: loaded cleanly; warn: loaded, but the page logged errors; error: failed to load. */
+  status: "ok" | "warn" | "error";
+  /** ISO time of the test. */
+  checked: string;
+  /** What went wrong (error) or what the page logged (warn). */
+  detail?: string;
+}
+
+export function parseHealth(raw: unknown, where: string): Health {
+  if (!isObject(raw)) fail(where, "health");
+  if (!parseVersion(raw.app)) fail(where, "health.app");
+  if (raw.status !== "ok" && raw.status !== "warn" && raw.status !== "error") fail(where, "health.status");
+  if (!str(raw.checked, 64)) fail(where, "health.checked");
+  if (!optStr(raw.detail, 2000)) fail(where, "health.detail");
+  return {
+    app: raw.app as string,
+    status: raw.status,
+    checked: raw.checked as string,
+    ...(raw.detail ? { detail: raw.detail as string } : {}),
   };
 }
 
@@ -258,6 +285,7 @@ export function parsePlugin(raw: unknown, where: string): RegistryPlugin {
     ...(raw.minAppVersion ? { minAppVersion: raw.minAppVersion as string } : {}),
     ...(pkg ? { package: pkg } : { unavailable: raw.unavailable as string }),
     ...(raw.downloads !== undefined ? { downloads: raw.downloads as number } : {}),
+    ...(raw.health !== undefined ? { health: parseHealth(raw.health, where) } : {}),
     ...(source ? { source } : {}),
     ...parseRelations(
       { requires: raw.requires, recommends: raw.recommends, conflicts: raw.conflicts, provides: raw.provides },
