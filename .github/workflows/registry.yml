@@ -154,4 +154,23 @@ jobs:
           zips=(registry-out/publish/*.zip)
           if [ ${#zips[@]} -gt 0 ]; then gh release upload registry "${zips[@]}" --repo "$GITHUB_REPOSITORY" --clobber; fi
           gh release upload registry registry-out/publish/registry.json registry-out/publish/registry.json.sig --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Release a new Plugin Manager version
+        # A release tagged with the manifest version, holding the package built from this
+        # commit, is what LearnHarness's catalog looks for; its notes are the version's
+        # section of CHANGELOG.md, with its ### headings raised to ## for the release page.
+        # Runs once per version: an existing tag is left alone.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(node -p 'require("./manifest.json").version')
+          zip=registry-out/publish/plugin-manager.zip
+          if [ ! -f "$zip" ] || gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "No new Plugin Manager version to release."
+            exit 0
+          fi
+          cp "$zip" "registry-out/plugin-manager-$version.zip"
+          awk -v v="$version" '/^## / { on = ($2 == v); next } on' CHANGELOG.md | sed 's/^### /## /' > registry-out/notes.md
+          [ -s registry-out/notes.md ] || echo "See the README for what the Plugin Manager does." > registry-out/notes.md
+          gh release create "v$version" "registry-out/plugin-manager-$version.zip" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Plugin Manager $version" --notes-file registry-out/notes.md
       - run: cat registry-out/coverage.md >> "$GITHUB_STEP_SUMMARY"

@@ -15,6 +15,7 @@ import { GitHubInstalls } from "./github.ts";
 import { AppCatalog } from "./app-catalog.ts";
 import { PLUGIN_ID } from "./shared/registry.ts";
 import { APP_CATALOG_NAME, APP_CATALOG_ZIP_MAX_BYTES, mergeAppCatalog, releaseUrl } from "./shared/app-catalog.ts";
+import { MAX_PROFILES, parseProfiles, parseSharedProfile, type Profile } from "./shared/profiles.ts";
 
 export interface Settings {
   /** Extra registries the user added (the official one is always first). */
@@ -33,9 +34,27 @@ export interface Settings {
 
 const DEFAULT_SETTINGS: Settings = { extraRegistries: [], autoRefresh: true, trustAcknowledged: false, reenable: [] };
 
+/**
+ * The LearnHarness version, read the way the server reads it: from the
+ * app's package.json in the server's working directory (the checkout for
+ * `npm run dev`, the bundled server folder in the desktop app). The desktop
+ * app also reports it in its user agent; in a browser this is the only way.
+ */
+async function detectAppVersion(): Promise<string | undefined> {
+  try {
+    const pkg = JSON.parse(await fs.readFile(path.join(process.cwd(), "package.json"), "utf8"));
+    return pkg?.name === "learnharness" && typeof pkg.version === "string" && /^\d+\.\d+\.\d+$/.test(pkg.version)
+      ? pkg.version
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const idList = (raw: unknown): string[] =>
   Array.isArray(raw) ? [...new Set(raw.filter((id): id is string => typeof id === "string" && PLUGIN_ID.test(id)))].slice(0, 200) : [];
 const SETTINGS_FILE = "settings.json";
+const PROFILES_FILE = "profiles.json";
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
@@ -87,6 +106,7 @@ export function activate(ctx: PluginBackendContext) {
     ...(appCatalogOverride?.startsWith("https://") ? { url: appCatalogOverride } : {}),
   });
   const layoutOk = path.basename(dist) === "dist" && path.basename(path.dirname(dist)) === ctx.manifest.id;
+  const appVersion = detectAppVersion();
 
   let settingsCache: Settings | undefined;
   const readSettings = async (): Promise<Settings> => {
@@ -120,6 +140,20 @@ export function activate(ctx: PluginBackendContext) {
     await fs.rename(temp, file);
     settingsCache = next;
   };
+  const writeJsonFile = async (name: string, value: unknown) => {
+    await fs.mkdir(ctx.dataDirectory, { recursive: true });
+    const file = path.join(ctx.dataDirectory, name);
+    const temp = `${file}.${crypto.randomUUID()}.tmp`;
+    await fs.writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
+    await fs.rename(temp, file);
+  };
+  const readProfiles = async (): Promise<Profile[]> => {
+    try {
+      return parseProfiles(JSON.parse(await fs.readFile(path.join(ctx.dataDirectory, PROFILES_FILE), "utf8")));
+    } catch {
+      return [];
+    }
+  };
   const sources = async (): Promise<RegistrySource[]> => {
     const s = await readSettings();
     const official = registries.official();
@@ -145,12 +179,14 @@ export function activate(ctx: PluginBackendContext) {
     const list = await sources();
     if (force || settings.autoRefresh)
       await Promise.all([registries.refresh(list, { force, signal: ctx.signal }), appCatalog.refresh({ force, signal: ctx.signal })]);
-    const [catalog, app, disk, kept, githubSources] = await Promise.all([
+    const [catalog, app, disk, kept, githubSources, profiles, hostVersion] = await Promise.all([
       registries.catalog(list),
       appCatalog.listings(),
       installer.scan(),
       installer.keptData(),
       github.list(),
+      readProfiles(),
+      appVersion,
     ]);
     const merged = mergeAppCatalog<CatalogPlugin>(catalog.plugins, app.listings, (listing) => ({
       id: listing.id,
@@ -164,6 +200,7 @@ export function activate(ctx: PluginBackendContext) {
     return {
       selfId: ctx.manifest.id,
       selfVersion: ctx.manifest.version,
+      ...(hostVersion ? { appVersion: hostVersion } : {}),
       layoutOk,
       pluginsDirectory,
       settings,
@@ -174,6 +211,7 @@ export function activate(ctx: PluginBackendContext) {
       disk,
       kept,
       github: githubSources,
+      profiles,
     };
   };
 
@@ -235,6 +273,29 @@ export function activate(ctx: PluginBackendContext) {
   // After the app's catalog installed a plugin: bring back data kept from an earlier uninstall.
   ctx.handle("restore-kept", (input) => serial(() => installer.restoreKept(idOf(input))));
   ctx.handle("forget-data", (input) => serial(() => installer.forgetData(idOf(input))));
+
+  // Profiles: saved as a whole list; edits run one at a time with the disk changes.
+  ctx.handle("profile-save", (input) =>
+    serial(async () => {
+      if (!isObject(input)) throw new Error("Expected a profile.");
+      const shared = parseSharedProfile(input);
+      const profiles = await readProfiles();
+      const id = typeof input.id === "string" && profiles.some((p) => p.id === input.id) ? input.id : crypto.randomUUID();
+      const profile: Profile = { id, ...shared, updatedAt: new Date().toISOString() };
+      const index = profiles.findIndex((p) => p.id === id);
+      if (index >= 0) profiles[index] = profile;
+      else if (profiles.length >= MAX_PROFILES) throw new Error(`At most ${MAX_PROFILES} profiles.`);
+      else profiles.push(profile);
+      await writeJsonFile(PROFILES_FILE, { profiles });
+      return profile;
+    }),
+  );
+  ctx.handle("profile-delete", (input) =>
+    serial(async () => {
+      const id = isObject(input) && typeof input.id === "string" ? input.id : "";
+      await writeJsonFile(PROFILES_FILE, { profiles: (await readProfiles()).filter((p) => p.id !== id) });
+    }),
+  );
 
   ctx.handle("settings", async (input) => {
     const current = await readSettings();
