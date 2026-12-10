@@ -95,8 +95,8 @@ authors' GitHub releases ──┘        builds source-only plugins       + bui
   copy of the latest LearnHarness release, through the Plugin Manager, and records
   whether it starts. Results: *ok*, *warn* (started, but the app logged errors) or
   *error* (did not start). Only packages that changed, or a new LearnHarness release,
-  are retested. Results are tied to the exact package (SHA-256) and shown on each
-  card; installing a plugin that failed always asks first. The test says whether a
+  are retested. Results are tied to the exact package (SHA-256). Only *error* is
+  shown, on the plugin's card; installing such a plugin always asks first. The test says whether a
   plugin *works*, not whether it is *safe*: the job runs plugin code, so its output
   is validated before publishing and treated as advisory.
 - The **LearnHarness catalog** (`learnharness.ai/community-plugins.json`, LearnHarness 0.8.0+)

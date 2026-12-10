@@ -2523,17 +2523,14 @@ function testedPackage(
   return p && (!offer || offer.version === p.version) ? p : undefined;
 }
 
-/** What the registry's automatic load test found for this exact package. */
+/** A warning when this exact package did not start in the registry's automatic load test; nothing otherwise. */
 function healthLine(p: CatalogPlugin | undefined): HTMLElement | undefined {
   const h = p?.health;
-  if (!h) return undefined;
-  const text =
-    h.status === "ok"
-      ? `✓ Starts cleanly on LearnHarness ${h.app}`
-      : h.status === "warn"
-        ? `Starts on LearnHarness ${h.app}, but logged errors in our test`
-        : `✗ Did not start in our test on LearnHarness ${h.app}`;
-  const line = el("p", { className: `pm-health pm-health-${h.status}`, text });
+  if (h?.status !== "error") return undefined;
+  const line = el("p", {
+    className: "pm-health",
+    text: `✗ Did not start in our test on LearnHarness ${h.app}`,
+  });
   line.title = `Automatic load test, ${new Date(h.checked).toLocaleDateString()}${h.detail ? `\n${h.detail}` : ""}`;
   return line;
 }

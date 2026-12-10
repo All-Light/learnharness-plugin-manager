@@ -315,15 +315,6 @@
 .pm-health {
   margin: 0;
   font-size: 0.78rem;
-  color: var(--muted-foreground, var(--foreground));
-}
-.pm-health-ok {
-  color: color-mix(in oklab, #3fb950 75%, var(--foreground));
-}
-.pm-health-warn {
-  color: color-mix(in oklab, #d29922 80%, var(--foreground));
-}
-.pm-health-error {
   color: var(--destructive, #f85149);
 }
 .pm-chips {
