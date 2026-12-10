@@ -4,6 +4,10 @@ Each version's section becomes the notes of its GitHub release (`v<version>`), p
 by the registry workflow when that version reaches `main`. Its `###` headings become `##`
 headings there.
 
+## 0.3.1
+
+- Plugin cards no longer say a plugin starts cleanly. They only show the load test when a plugin did not start. Installing such a plugin still asks first.
+
 ## 0.3.0
 
 ### LearnHarness catalog
