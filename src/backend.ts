@@ -14,7 +14,9 @@ import { Registries, type CatalogPlugin, type RegistrySource } from "./registrie
 import { GitHubInstalls } from "./github.ts";
 import { AppCatalog } from "./app-catalog.ts";
 import { PLUGIN_ID } from "./shared/registry.ts";
-import { APP_CATALOG_NAME, APP_CATALOG_ZIP_MAX_BYTES, mergeAppCatalog, releaseUrl } from "./shared/app-catalog.ts";
+import { APP_CATALOG_NAME, APP_CATALOG_ZIP_MAX_BYTES, compatibleRelease, mergeAppCatalog, releaseUrl, repositoryOf } from "./shared/app-catalog.ts";
+import { compareVersions } from "./shared/semver.ts";
+import { Readmes, type ReadmeCandidate } from "./readme.ts";
 import { MAX_PROFILES, parseProfiles, parseSharedProfile, type Profile } from "./shared/profiles.ts";
 
 export interface Settings {
@@ -105,6 +107,7 @@ export function activate(ctx: PluginBackendContext) {
     reservedIds: RESERVED_IDS,
     ...(appCatalogOverride?.startsWith("https://") ? { url: appCatalogOverride } : {}),
   });
+  const readmes = new Readmes();
   const layoutOk = path.basename(dist) === "dist" && path.basename(path.dirname(dist)) === ctx.manifest.id;
   const appVersion = detectAppVersion();
 
@@ -245,6 +248,34 @@ export function activate(ctx: PluginBackendContext) {
       return result;
     }),
   );
+
+  // The README shown when a plugin is opened: the one the LearnHarness catalog pins (as
+  // Settings → Community plugins → Browse shows it), else the one at the version the
+  // registry installs or it was installed from, else the copy in its folder on disk.
+  ctx.handle("readme", async (input) => {
+    const id = idOf(input);
+    const [entry, listing, installedFromGitHub, hostVersion] = await Promise.all([
+      registries.find(await sources(), id),
+      appCatalog.find(id),
+      github.list(),
+      appVersion,
+    ]);
+    const release = listing
+      ? (compatibleRelease(listing, hostVersion) ?? [...listing.releases].sort((a, b) => compareVersions(b.version, a.version))[0])
+      : undefined;
+    const candidates: ReadmeCandidate[] = [];
+    if (listing && release?.readme)
+      candidates.push({ from: "app-catalog", repository: listing.repository, ref: release.readme.commit, path: release.readme.path });
+    if (entry?.source)
+      candidates.push({ from: "registry", repository: entry.source.repo, ref: entry.source.ref, folder: entry.source.path ?? "" });
+    if (listing && release) candidates.push({ from: "app-catalog", repository: listing.repository, ref: release.tag, folder: "" });
+    const gh = installedFromGitHub.find((g) => g.id === id);
+    if (gh) candidates.push({ from: "github", repository: gh.repo, ref: gh.tag, folder: "" });
+    const home = entry && !entry.source ? repositoryOf(entry) : undefined;
+    if (home) candidates.push({ from: "homepage", repository: home, ref: "HEAD", folder: "" });
+    const folder = path.join(pluginsDirectory, id);
+    return readmes.find(candidates, [path.join(folder, "dist"), folder], ctx.signal);
+  });
 
   ctx.handle("install-github", (input) =>
     serial(async () => {

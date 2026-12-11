@@ -4,6 +4,12 @@ Each version's section becomes the notes of its GitHub release (`v<version>`), p
 by the registry workflow when that version reaches `main`. Its `###` headings become `##`
 headings there.
 
+## 0.4.0
+
+- Click a plugin to open its details and README beside the list, as in **Settings** → **Community plugins** → **Browse**. The README is the same one Browse shows for plugins in the LearnHarness catalog, and the one at the installed version for the others. Screenshots hosted on GitHub are shown; other images show their description.
+- The plugin's actions (Install, Update, Enable, …) and links to its source and issues are at the top of the details.
+- The Plugin Manager fits narrow windows: the tabs scroll sideways instead of pushing the page off the screen.
+
 ## 0.3.1
 
 - Plugin cards no longer say a plugin starts cleanly. They only show the load test when a plugin did not start. Installing such a plugin still asks first.
