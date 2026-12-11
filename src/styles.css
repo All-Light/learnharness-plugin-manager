@@ -5,8 +5,11 @@
   gap: 12px;
   padding: 16px 20px 40px;
   max-width: 1200px;
+  width: 100%;
+  box-sizing: border-box;
   margin: 0 auto;
   color: var(--foreground);
+  overflow-wrap: break-word;
 }
 .pm-head {
   display: flex;
@@ -19,6 +22,10 @@
   gap: 2px;
   border-bottom: 1px solid var(--border);
   flex: 1 1 auto;
+  /* In a narrow window the tabs scroll sideways instead of widening the page. */
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .pm-tab {
   background: none;
@@ -29,6 +36,8 @@
   cursor: pointer;
   font: inherit;
   font-size: 0.9rem;
+  flex: none;
+  white-space: nowrap;
 }
 .pm-tab:hover {
   color: var(--foreground);
@@ -44,7 +53,7 @@
 }
 .pm-search {
   flex: 0 1 260px;
-  min-width: 160px;
+  min-width: 0;
   padding: 5px 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -89,6 +98,7 @@
 }
 .pm-summary {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 0.8rem;
   color: var(--muted-foreground, var(--foreground));
 }
@@ -103,7 +113,7 @@
 }
 .pm-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 12px;
 }
 .pm-card {
@@ -132,6 +142,9 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  /* Host badges never wrap; in a very narrow card they are cut off instead of widening it. */
+  max-width: 100%;
+  overflow: hidden;
 }
 .pm-card-meta {
   display: flex;
@@ -148,6 +161,7 @@
 }
 .pm-note {
   margin: 0;
+  overflow-wrap: anywhere;
   font-size: 0.8rem;
   color: var(--muted-foreground, var(--foreground));
 }
@@ -217,6 +231,7 @@
 }
 .pm-form input {
   flex: 1 1 220px;
+  min-width: 0;
   padding: 5px 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -301,8 +316,16 @@
 }
 .pm-summary-row {
   justify-content: space-between;
+  margin-bottom: 12px;
+}
+.pm-split .pm-summary-row {
+  margin-bottom: 0;
+}
+.pm-summary-row > * {
+  min-width: 0;
 }
 .pm-sort {
+  max-width: 100%;
   margin-left: 4px;
   padding: 2px 6px;
   border-radius: 6px;
@@ -435,4 +458,212 @@
 }
 .pm-preview-bad .pm-preview-state {
   color: inherit;
+}
+
+
+/* ---- Plugin details and README, opened from a card (like Settings → Community plugins → Browse) ---- */
+.pm-detail[hidden] {
+  display: none;
+}
+.pm-card-openable {
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.pm-card-openable:hover {
+  background: color-mix(in oklab, var(--accent, transparent) 50%, var(--card, var(--background)));
+}
+.pm-card-open {
+  all: unset;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.pm-card-open:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pm-card-open:focus-visible,
+.pm-card-compact:focus-visible,
+.pm-icon-button:focus-visible {
+  outline: 2px solid var(--ring, var(--primary));
+  outline-offset: 2px;
+}
+/* While details are open the view fills the window: list and details scroll on their own. */
+.pm-split {
+  /* The view's mount box has the window's height (a block box, or a flex item in older layouts). */
+  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  padding-bottom: 16px;
+}
+.pm-split .pm-main {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card, var(--background));
+  overflow: hidden;
+}
+.pm-split .pm-body {
+  flex: 0 0 clamp(240px, 28%, 340px);
+  min-width: 0;
+  overflow-y: auto;
+  padding: 12px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pm-split .pm-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.pm-split .pm-section {
+  margin: 4px 0 0;
+}
+.pm-card-compact {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+button.pm-card-compact {
+  cursor: pointer;
+}
+button.pm-card-compact:hover,
+.pm-card-active {
+  background: color-mix(in oklab, var(--accent, transparent) 50%, transparent);
+}
+.pm-card-active {
+  border-color: var(--ring, var(--primary));
+}
+.pm-compact-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.pm-compact-meta {
+  font-size: 0.75rem;
+  color: var(--muted-foreground, var(--foreground));
+  overflow-wrap: anywhere;
+}
+.pm-compact-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--muted-foreground, var(--foreground));
+  overflow-wrap: anywhere;
+}
+.pm-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 16px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.pm-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.pm-panel .pm-card-title {
+  align-items: baseline;
+  /* Room for the close button, which stays in the top-right corner. */
+  padding-right: 36px;
+}
+.pm-panel .pm-detail-close {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+.pm-panel h2 {
+  margin: 0;
+  font-family: var(--font-title, inherit);
+  font-size: 1.6rem;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.pm-panel .pm-desc {
+  font-size: 1rem;
+  color: var(--muted-foreground, var(--foreground));
+}
+.pm-panel .pm-actions {
+  margin-top: 4px;
+}
+.pm-icon-button {
+  all: unset;
+  box-sizing: border-box;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-left: auto;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--muted-foreground, var(--foreground));
+}
+.pm-icon-button:hover {
+  color: var(--foreground);
+  background: var(--accent, transparent);
+}
+.pm-readme {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pm-readme-doc {
+  display: flex;
+  flex-direction: column;
+  gap: 1em;
+}
+.pm-readme-images {
+  margin: 0;
+  line-height: 1.8;
+}
+.pm-readme-center {
+  text-align: center;
+}
+.pm-readme-images img {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+.pm-readme-images a {
+  text-decoration: none;
+}
+.pm-readme-alt {
+  font-size: 0.8rem;
+  color: var(--muted-foreground, var(--foreground));
+}
+.pm-readme-images a .pm-readme-alt {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.pm-readme-source {
+  margin-top: 16px;
+}
+@media (max-width: 760px) {
+  .pm-split .pm-main {
+    flex-direction: column;
+  }
+  .pm-split .pm-body {
+    flex: 0 0 auto;
+    max-height: 40%;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
 }

@@ -3,9 +3,13 @@
 Find, install, update and remove LearnHarness community plugins and themes with one click.
 Install this one plugin by hand; it handles every other plugin from then on.
 
+![Discover: every community plugin with its downloads, licence and conflicts](docs/screenshots/discover.png)
+
 - **Every plugin on [awesome-learnharness](https://github.com/tn-lorenz/awesome-learnharness)
   and in the LearnHarness catalog** (Settings → Community plugins → Browse) is listed, with
   search. New entries on either list appear automatically within a few hours.
+- **README on click.** Click a plugin to open its details and README beside the list, as in
+  Settings → Community plugins → Browse. Screenshots hosted on GitHub are shown.
 - **Works with the LearnHarness catalog.** Plugins listed there are installed through
   LearnHarness's own catalog installer, so Settings → Community plugins can update and
   remove them as well. The Plugin Manager never overwrites a plugin LearnHarness installed.
@@ -49,6 +53,22 @@ Install this one plugin by hand; it handles every other plugin from then on.
 - **Themes** from the awesome list: preview, add and apply.
 - **Your own plugins:** install any public GitHub repository's latest release
   (**Sources → Install from GitHub**), or add your own registry.
+
+### Screenshots
+
+**Details and README.** Click a plugin to read its README beside the list. Conflicts show
+before you install.
+
+![A plugin's details and README beside the list, with its conflict warning](docs/screenshots/details.png)
+
+**Share a profile** as readable JSON.
+
+![The Share dialog with a profile as JSON and a copy button](docs/screenshots/profile-share.png)
+
+**Import a profile.** The preview shows what each plugin needs and what is turned off,
+before anything changes.
+
+![The Import dialog previewing which plugins will be installed and which turned off](docs/screenshots/profile-import.png)
 
 ## Install (new users)
 
@@ -109,6 +129,11 @@ authors' GitHub releases ──┘        builds source-only plugins       + bui
   A new install of a listed plugin also goes through LearnHarness, unless the registry has a
   newer version. On LearnHarness before 0.8.0 the manager installs catalog plugins itself,
   checked against the catalog's sha256.
+- **READMEs** are read from GitHub: at the commit the LearnHarness catalog pins (what
+  Browse shows), else at the release or commit the registry installs. They are rendered by
+  LearnHarness's own Markdown renderer. Images are loaded only from GitHub (repository
+  files, attachments and badges); any other image shows its alt text. When GitHub cannot be
+  reached, an installed plugin's own README file is shown.
 - `registry/sources.json` adds what the list can't say: relationships, notes and build
   settings. Entries on the awesome list that are not curated yet are added automatically.
   Each run writes a coverage report to the workflow summary, mapping every list entry

@@ -38,6 +38,12 @@ import {
   type ProfilePlan,
   type SharedProfile,
 } from "./shared/profiles.ts";
+import {
+  readmePage,
+  splitReadme,
+  type Readme,
+  type ReadmeImage,
+} from "./shared/readme.ts";
 
 // ---- Data from the backend -------------------------------------------------
 
@@ -125,6 +131,7 @@ const CORE_RELATIONS: Record<string, Relations> = {
 
 const COPY_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
 const CHECK_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`;
+const CLOSE_ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
 const ICON = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3h7z"/></svg>`;
 
 type Tab =
@@ -134,6 +141,8 @@ type Tab =
   | "updates"
   | "themes"
   | "sources";
+/** Tabs whose plugin cards open the plugin's details and README. */
+const DETAIL_TABS = new Set<Tab>(["discover", "installed", "updates"]);
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -364,6 +373,18 @@ export function activate(ctx: PluginFrontendContext) {
       reloadHostSoon();
   });
   ctx.onResync(() => void model.load());
+
+  // READMEs are downloaded once per plugin while LearnHarness runs; Refresh downloads them again.
+  const readmes = new Map<string, Promise<Readme | null>>();
+  const loadReadme = (id: string): Promise<Readme | null> => {
+    let readme = readmes.get(id);
+    if (!readme) {
+      const loading = ctx.call<Readme | null>("readme", { id });
+      loading.catch(() => readmes.get(id) === loading && readmes.delete(id));
+      readmes.set(id, (readme = loading));
+    }
+    return readme;
+  };
 
   // ---- dialogs ----
   const choose = <T extends string>(
@@ -1496,6 +1517,8 @@ export function activate(ctx: PluginFrontendContext) {
     let tab: Tab = "discover";
     let query = "";
     let sort: "popular" | "name" = "popular";
+    /** The plugin whose details and README are open beside the list. */
+    let selected: string | undefined;
     const root = el("div", { className: "pm" });
     const tabs = el("div", {
       className: "pm-tabs",
@@ -1516,7 +1539,13 @@ export function activate(ctx: PluginFrontendContext) {
       attrs: { "aria-live": "polite" },
     });
     const body = el("div", { className: "pm-body" });
-    root.append(head, statusBar, body);
+    // The details pane stays in place across renders, so its README and scroll position survive.
+    const detailHead = el("div", { className: "pm-detail-head" });
+    const readmeBox = el("div", { className: "pm-readme" });
+    const detail = el("section", { className: "pm-detail" }, detailHead, readmeBox);
+    detail.hidden = true;
+    const main = el("div", { className: "pm-main" }, body, detail);
+    root.append(head, statusBar, main);
     container.append(root);
 
     ctx.ui.mountButton(
@@ -1527,6 +1556,8 @@ export function activate(ctx: PluginFrontendContext) {
         size: "sm",
         onClick: () =>
           guard("Downloading the plugin list…", async () => {
+            readmes.clear();
+            readmeFor = undefined;
             await model.load(true);
             setStatus({
               kind: "success",
@@ -1542,7 +1573,29 @@ export function activate(ctx: PluginFrontendContext) {
     });
 
     let renderScope: AbortController | undefined;
-    signal.addEventListener("abort", () => renderScope?.abort());
+    let readmeScope: AbortController | undefined;
+    /** The plugin whose README is in readmeBox. */
+    let readmeFor: string | undefined;
+    signal.addEventListener("abort", () => {
+      renderScope?.abort();
+      readmeScope?.abort();
+    });
+
+    /** Open a plugin's details (or close them), keeping focus on its card in the list. */
+    const select = (id: string | undefined) => {
+      const focus = id ?? selected;
+      selected = id;
+      render();
+      const card =
+        focus &&
+        body.querySelector<HTMLElement>(
+          `[data-plugin-id="${CSS.escape(focus)}"]`,
+        );
+      if (card) {
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "nearest" });
+      }
+    };
 
     const button = (
       parent: HTMLElement,
@@ -1607,6 +1660,7 @@ export function activate(ctx: PluginFrontendContext) {
         });
         b.addEventListener("click", () => {
           tab = id;
+          selected = undefined;
           render();
         });
         tabs.append(b);
@@ -1737,9 +1791,91 @@ export function activate(ctx: PluginFrontendContext) {
       return el("div", { className: "pm-relations" }, ...parts);
     }
 
+    /** A plugin in a list: the full card, or a compact one while a plugin's details are open. */
     function pluginCard(
       p: CatalogPlugin | undefined,
       h: HostPlugin | undefined,
+    ): HTMLElement {
+      const id = p?.id ?? h!.id;
+      if (selected) return compactCard(p, h);
+      const card = pluginPanel(p, h, false);
+      if (h?.origin !== "core") {
+        card.classList.add("pm-card-openable");
+        card.addEventListener("click", (event) => {
+          // Buttons and links keep their own job; selecting text does not open the plugin.
+          const target = event.target as Element | null;
+          if (
+            target?.closest("a, button, input, select, textarea, label") ||
+            window.getSelection()?.toString()
+          )
+            return;
+          select(id);
+        });
+      }
+      return card;
+    }
+
+    function compactCard(
+      p: CatalogPlugin | undefined,
+      h: HostPlugin | undefined,
+    ): HTMLElement {
+      const id = p?.id ?? h!.id;
+      const name = h?.manifest?.name ?? p?.name ?? id;
+      const author = p?.author ?? h?.manifest?.author;
+      const description = p?.description || h?.manifest?.description;
+      const state = !h
+        ? undefined
+        : h.origin === "core"
+          ? "Core"
+          : h.enabled
+            ? "Enabled"
+            : "Disabled";
+      const active = id === selected;
+      const meta = el("span", { className: "pm-compact-meta" });
+      const facts: (string | HTMLElement)[] = [];
+      if (author) facts.push(`by ${author}`);
+      if (state) facts.push(state);
+      if (p?.downloads !== undefined)
+        facts.push(
+          el("span", {
+            text: `↓ ${formatCount(p.downloads)}`,
+            attrs: {
+              title: `${p.downloads.toLocaleString()} downloads of this plugin's release files on GitHub`,
+            },
+          }),
+        );
+      facts.forEach((fact, i) => meta.append(...(i ? [" · ", fact] : [fact])));
+      const parts = [
+        el("span", { className: "pm-compact-name", text: name }),
+        meta,
+        description &&
+          el("span", { className: "pm-compact-desc", text: description }),
+      ];
+      const className = `pm-card pm-card-compact${active ? " pm-card-active" : ""}`;
+      // Core plugins have no details here: Settings → Core plugins manages them.
+      if (h?.origin === "core") return el("div", { className }, ...parts);
+      const card = el(
+        "button",
+        {
+          className,
+          attrs: {
+            type: "button",
+            "data-plugin-id": id,
+            "aria-label": `Open ${name}`,
+            ...(active ? { "aria-current": "true" } : {}),
+          },
+        },
+        ...parts,
+      );
+      card.addEventListener("click", () => select(id));
+      return card;
+    }
+
+    /** Everything about a plugin, with its actions: a card in a list, or the head of the details pane. */
+    function pluginPanel(
+      p: CatalogPlugin | undefined,
+      h: HostPlugin | undefined,
+      detailed: boolean,
     ): HTMLElement {
       const id = p?.id ?? h!.id;
       const disk = model.diskById().get(id);
@@ -1749,12 +1885,26 @@ export function activate(ctx: PluginFrontendContext) {
         ? (disk?.version ?? h.manifest?.version)
         : undefined;
       const name = h?.manifest?.name ?? p?.name ?? id;
-      const card = el("article", { className: "pm-card" });
-      const title = el(
-        "div",
-        { className: "pm-card-title" },
-        el("h3", { text: name }),
-      );
+      const card = el("article", {
+        className: detailed ? "pm-panel" : "pm-card",
+      });
+      let heading: HTMLElement;
+      if (detailed) heading = el("h2", { text: name });
+      else if (h?.origin === "core") heading = el("h3", { text: name });
+      else {
+        const open = el("button", {
+          className: "pm-card-open",
+          text: name,
+          attrs: {
+            type: "button",
+            "data-plugin-id": id,
+            title: "Show details and README",
+          },
+        });
+        open.addEventListener("click", () => select(id));
+        heading = el("h3", {}, open);
+      }
+      const title = el("div", { className: "pm-card-title" }, heading);
       const meta = el("div", { className: "pm-card-meta" });
       const author = p?.author ?? h?.manifest?.author;
       if (author) meta.append(el("span", { text: `by ${author}` }));
@@ -1770,9 +1920,22 @@ export function activate(ctx: PluginFrontendContext) {
           }),
         );
       if (p?.license) meta.append(el("span", { text: p.license }));
-      if (p?.homepage) meta.append(link(p.homepage, "Source"));
+      if (p?.homepage && !detailed) meta.append(link(p.homepage, "Source"));
       const badges = el("div", { className: "pm-badges" });
       title.append(badges);
+      if (detailed) {
+        const close = el("button", {
+          className: "pm-icon-button pm-detail-close",
+          attrs: {
+            type: "button",
+            "aria-label": "Close details",
+            title: "Close details",
+          },
+        });
+        close.innerHTML = CLOSE_ICON;
+        close.addEventListener("click", () => select(undefined));
+        title.append(close);
+      }
       card.append(title, meta);
       const description = p?.description || h?.manifest?.description;
       if (description)
@@ -1810,6 +1973,18 @@ export function activate(ctx: PluginFrontendContext) {
       }
       const actions = el("div", { className: "pm-actions" });
       card.append(actions);
+      if (detailed) {
+        const repo =
+          p?.appCatalog?.repository ??
+          (p ? repositoryOf(p) : undefined) ??
+          model.overview?.github.find((g) => g.id === id)?.repo;
+        const home = p?.homepage ?? (repo && `https://github.com/${repo}`);
+        const links = el("div", { className: "pm-card-meta pm-links" });
+        if (home) links.append(link(home, "Source"));
+        if (repo)
+          links.append(link(`https://github.com/${repo}/issues`, "Plugin bugs"));
+        if (links.childElementCount) card.append(links);
+      }
       // Badges and buttons are host widgets; they mount when the card is in the document.
       queueMicrotask(() => {
         if (renderScope?.signal.aborted) return;
@@ -2484,9 +2659,116 @@ export function activate(ctx: PluginFrontendContext) {
       });
     }
 
+    /** The details pane: rebuilt on every render, except the README, which loads once per plugin. */
+    function renderDetail() {
+      detail.hidden = !selected;
+      detailHead.replaceChildren();
+      if (readmeFor !== selected) {
+        readmeScope?.abort();
+        readmeBox.replaceChildren();
+        readmeFor = selected;
+        detail.scrollTop = 0;
+        if (selected) {
+          readmeScope = new AbortController();
+          void showReadme(selected, readmeScope.signal);
+        }
+      }
+      if (!selected) return;
+      const p = model.catalogById().get(selected);
+      const h = model.hostById().get(selected);
+      detail.setAttribute(
+        "aria-label",
+        `Details for ${h?.manifest?.name ?? p?.name ?? selected}`,
+      );
+      detailHead.append(pluginPanel(p, h, true));
+    }
+
+    async function showReadme(id: string, scope: AbortSignal) {
+      readmeBox.replaceChildren(
+        el("p", {
+          className: "pm-note",
+          text: "Loading README…",
+          attrs: { role: "status" },
+        }),
+      );
+      let readme: Readme | null;
+      try {
+        readme = await loadReadme(id);
+      } catch (error) {
+        if (scope.aborted) return;
+        const row = el("div", { className: "pm-row" });
+        readmeBox.replaceChildren(
+          el("p", {
+            className: "pm-note",
+            text: `Could not load the README: ${errorText(error)}`,
+            attrs: { role: "alert" },
+          }),
+          row,
+        );
+        ctx.ui.mountButton(
+          row,
+          {
+            label: "Retry README",
+            variant: "outline",
+            size: "sm",
+            onClick: () => {
+              readmeFor = undefined;
+              render();
+            },
+          },
+          { signal: scope },
+        );
+        return;
+      }
+      if (scope.aborted) return;
+      if (!readme) {
+        readmeBox.replaceChildren(
+          el("p", {
+            className: "pm-note",
+            text: "This plugin has no README. See its source for details.",
+          }),
+        );
+        return;
+      }
+      const doc = el("div", { className: "pm-readme-doc" });
+      readmeBox.replaceChildren(doc);
+      for (const part of splitReadme(readme.markdown, readme.source)) {
+        if (part.kind === "markdown") {
+          const text = el("div", { className: "pm-readme-text" });
+          doc.append(text);
+          ctx.ui.mountMarkdown(text, { text: part.text }, { signal: scope });
+          continue;
+        }
+        const row = el("p", {
+          className: `pm-readme-images${part.center ? " pm-readme-center" : ""}`,
+        });
+        for (const image of part.images) row.append(readmeImage(image), " ");
+        doc.append(row);
+      }
+      readmeBox.append(
+        el(
+          "p",
+          { className: "pm-note pm-readme-source" },
+          readme.source
+            ? link(readmePage(readme.source), "README source")
+            : "README from the plugin's folder on this computer.",
+        ),
+      );
+    }
+
     function render() {
       renderScope?.abort();
       renderScope = new AbortController();
+      // Details close when their plugin is gone, or on a tab without plugin cards.
+      if (
+        selected &&
+        !(
+          DETAIL_TABS.has(tab) &&
+          (model.catalogById().has(selected) || model.hostById().has(selected))
+        )
+      )
+        selected = undefined;
+      root.classList.toggle("pm-split", !!selected);
       renderTabs();
       renderStatus();
       body.replaceChildren();
@@ -2496,6 +2778,7 @@ export function activate(ctx: PluginFrontendContext) {
       else if (tab === "updates") renderUpdates();
       else if (tab === "themes") renderThemes();
       else renderSources();
+      renderDetail();
     }
 
     const unsubscribe = model.subscribe(render);
@@ -2513,6 +2796,33 @@ export function activate(ctx: PluginFrontendContext) {
       renderScope?.abort();
     };
   }
+}
+
+/** An image of a README image row; its alt text when it is not shown or fails to load. */
+function readmeImage(image: ReadmeImage): Node {
+  const alt = () =>
+    image.alt
+      ? el("span", { className: "pm-readme-alt", text: image.alt })
+      : document.createTextNode("");
+  let node: Node = alt();
+  if (image.src) {
+    const img = el("img", {
+      attrs: {
+        alt: image.alt,
+        loading: "lazy",
+        decoding: "async",
+        referrerpolicy: "no-referrer",
+      },
+    });
+    if (image.width) img.width = image.width;
+    img.addEventListener("error", () => img.replaceWith(alt()), { once: true });
+    img.src = image.src;
+    node = img;
+  }
+  if (!image.href) return node;
+  const a = link(image.href, "");
+  a.append(node);
+  return a;
 }
 
 /** The registry entry when the version offered is the registry's own package, whose load test the entry carries. */

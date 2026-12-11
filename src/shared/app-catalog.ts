@@ -30,6 +30,8 @@ export interface AppCatalogRelease {
   tag: string;
   asset: string;
   sha256: string;
+  /** The README at the commit the release was built from, as Settings → Community plugins → Browse shows it. */
+  readme?: { commit: string; path: string };
 }
 export interface AppCatalogListing {
   id: string;
@@ -50,12 +52,22 @@ const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REPOSITORY = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
 const ASSET = /^[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.zip$/;
 const SHA256 = /^[a-f0-9]{64}$/;
+const COMMIT = /^[a-f0-9]{40}$/;
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const text = (v: unknown, max: number): v is string => typeof v === "string" && !!v.trim() && v.length <= max;
+/** A file path inside a repository: relative, no "." or ".." segments, no control characters. */
+export function isRepositoryPath(v: unknown): v is string {
+  return (
+    typeof v === "string" &&
+    v.length <= 1024 &&
+    !/[\\\u0000-\u001f\u007f]/.test(v) &&
+    v.split("/").every((segment) => !!segment && segment !== "." && segment !== "..")
+  );
+}
 
 function parseRelease(raw: unknown): AppCatalogRelease {
   if (!isObject(raw)) throw new Error("release is not an object");
-  const { version, apiVersion, minAppVersion, publishedAt, tag, asset, sha256 } = raw;
+  const { version, apiVersion, minAppVersion, publishedAt, tag, asset, sha256, readme } = raw;
   if (typeof version !== "string" || !parseVersion(version)) throw new Error("bad version");
   if (typeof apiVersion !== "number" || !Number.isSafeInteger(apiVersion) || apiVersion < 1) throw new Error("bad apiVersion");
   if (typeof minAppVersion !== "string" || !parseVersion(minAppVersion)) throw new Error("bad minAppVersion");
@@ -63,7 +75,12 @@ function parseRelease(raw: unknown): AppCatalogRelease {
   if (tag !== version && tag !== `v${version}`) throw new Error("tag does not match version");
   if (typeof asset !== "string" || !ASSET.test(asset)) throw new Error("bad asset");
   if (typeof sha256 !== "string" || !SHA256.test(sha256)) throw new Error("bad sha256");
-  return { version, apiVersion, minAppVersion, publishedAt, tag, asset, sha256 };
+  // An unusable README location only costs the README, not the listing.
+  const pinned =
+    isObject(readme) && typeof readme.commit === "string" && COMMIT.test(readme.commit) && isRepositoryPath(readme.path)
+      ? { readme: { commit: readme.commit, path: readme.path } }
+      : {};
+  return { version, apiVersion, minAppVersion, publishedAt, tag, asset, sha256, ...pinned };
 }
 
 /**
