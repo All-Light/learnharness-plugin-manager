@@ -18,7 +18,7 @@
     "registry:assemble": "tsx scripts/registry/assemble.ts"
   },
   "dependencies": {
-    "fflate": "^0.8.3"
+    "fflate": "^0.8.4"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.5.2",
